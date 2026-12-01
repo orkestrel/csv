@@ -138,3 +138,22 @@ describe('buildInferenceTraps', () => {
 		expect(rows.filter(isBlank)).toEqual([])
 	})
 })
+
+describe('isNamedRow', () => {
+	it('accepts an object carrying a string name and refuses anything else', () => {
+		expect(isNamedRow({ name: 'Ada' })).toBe(true)
+		expect(isNamedRow({ name: 1 })).toBe(false)
+		expect(isNamedRow({})).toBe(false)
+		expect(isNamedRow(null)).toBe(false)
+	})
+})
+
+describe('survivesNumericRead', () => {
+	it('accepts canonical finite decimal text and rejects traps', () => {
+		expect(survivesNumericRead('42')).toBe(true)
+		expect(survivesNumericRead('3.5')).toBe(true)
+		expect(survivesNumericRead('007')).toBe(false)
+		expect(survivesNumericRead('NaN')).toBe(false)
+		expect(survivesNumericRead('1e5')).toBe(false)
+	})
+})

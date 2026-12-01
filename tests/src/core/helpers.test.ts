@@ -30,7 +30,7 @@ import {
 	wrapQuoted,
 } from '@src/core'
 import { BOM } from '@orkestrel/codec'
-import { captureError } from '@orkestrel/test'
+import { captureError, requireValue } from '@orkestrel/test'
 import { assertAndNarrow, buildMixedNewlineCSV, buildQuotedField } from '../../setup.js'
 import { describe, expect, it } from 'vitest'
 
@@ -360,7 +360,7 @@ describe('serializeCell', () => {
 		expect(serializeCell(10n, '')).toBe('10')
 	})
 
-	it('JSON-stringifies objects/arrays', () => {
+	it('serializes objects and arrays as JSON', () => {
 		expect(serializeCell({ a: 1 }, '')).toBe('{"a":1}')
 		expect(serializeCell([1, 2], '')).toBe('[1,2]')
 	})
@@ -603,7 +603,7 @@ describe('scanQuoted', () => {
 		expect(scan.field).toEqual({ value: 'a"b\\c', quoted: true })
 	})
 
-	it('a doubled quote is NOT an escape under the backslash escape style', () => {
+	it('treats a doubled quote as literal rather than an escape under the backslash escape style', () => {
 		const scan = scanQuoted('"a""b"', START, resolveParseOptions({ escape: 'backslash' }))
 		expect(scan.field).toEqual({ value: 'a"b"', quoted: true })
 		expect(scan.errors).toHaveLength(1)
@@ -669,9 +669,7 @@ describe('scanRecords', () => {
 		const { records, errors } = scanRecords(`a,${buildQuotedField()},b`)
 		expect(errors).toHaveLength(0)
 		expect(records).toHaveLength(1)
-		const record = records[0]
-		expect(record).toBeDefined()
-		if (record === undefined) return
+		const record = requireValue(records[0], 'expected scanned record')
 		expect(record.fields[1]).toEqual({ value: 'a,b\r\nc"d', quoted: true })
 	})
 
@@ -680,9 +678,7 @@ describe('scanRecords', () => {
 		const { records, errors } = scanRecords(input)
 		expect(records).toHaveLength(2)
 		expect(errors).toHaveLength(1)
-		const error = errors[0]
-		expect(error).toBeDefined()
-		if (error === undefined) return
+		const error = requireValue(errors[0], 'expected unterminated-quote error')
 		expect(error.code).toBe('UNTERMINATED_QUOTE')
 		expect(error.line).toBe(2)
 		expect(error.column).toBe(3)
@@ -692,23 +688,19 @@ describe('scanRecords', () => {
 	it('collects BAD_QUOTE for an illegal char after a closing quote, keeping both fields', () => {
 		const { records, errors } = scanRecords('"ab"c,x')
 		expect(errors).toHaveLength(1)
-		const error = errors[0]
-		expect(error).toBeDefined()
-		if (error === undefined) return
+		const error = requireValue(errors[0], 'expected bad-quote error')
 		expect(error.code).toBe('BAD_QUOTE')
 		expect(error.line).toBe(1)
 		expect(error.column).toBe(5)
 		expect(error.offset).toBe(4)
 		expect(records).toHaveLength(1)
-		const record = records[0]
-		expect(record).toBeDefined()
-		if (record === undefined) return
+		const record = requireValue(records[0], 'expected scanned record')
 		expect(record.fields).toHaveLength(2)
 		expect(record.fields[0]).toEqual({ value: 'abc', quoted: true })
 		expect(record.fields[1]).toEqual({ value: 'x', quoted: false })
 	})
 
-	it('handles mixed CRLF / LF / bare-CR separators with correct record count and line numbers', () => {
+	it('tracks record count and line numbers across mixed CRLF / LF / bare-CR separators', () => {
 		const csv = `${buildMixedNewlineCSV()}\n"bad`
 		const { records, errors } = scanRecords(csv)
 		expect(records).toHaveLength(5)
@@ -717,18 +709,14 @@ describe('scanRecords', () => {
 			{ value: '4', quoted: false },
 		])
 		expect(records[2]?.start.line).toBe(3)
-		const error = errors[0]
-		expect(error).toBeDefined()
-		if (error === undefined) return
+		const error = requireValue(errors[0], 'expected unterminated-quote error')
 		expect(error.code).toBe('UNTERMINATED_QUOTE')
 		expect(error.line).toBe(5)
 	})
 
 	it('preserves an embedded CRLF inside a quoted field verbatim', () => {
 		const { records } = scanRecords('a,"x\r\ny"')
-		const record = records[0]
-		expect(record).toBeDefined()
-		if (record === undefined) return
+		const record = requireValue(records[0], 'expected scanned record')
 		expect(record.fields[1]).toEqual({ value: 'x\r\ny', quoted: true })
 	})
 
@@ -788,7 +776,7 @@ describe('scanRecords', () => {
 		expect(dropped.records).toHaveLength(2)
 	})
 
-	it('does not treat a whitespace-only line as blank', () => {
+	it('keeps a whitespace-only line rather than treating it as blank', () => {
 		const { records } = scanRecords('a,b\n   \nc,d', { blanks: false })
 		expect(records).toHaveLength(3)
 		expect(records[1]?.fields).toEqual([{ value: '   ', quoted: false }])
@@ -802,9 +790,7 @@ describe('scanRecords', () => {
 			{ value: 'a', quoted: false },
 			{ value: 'b', quoted: false },
 		])
-		const error = errors[0]
-		expect(error).toBeDefined()
-		if (error === undefined) return
+		const error = requireValue(errors[0], 'expected unterminated-quote error')
 		expect(error.line).toBe(4)
 	})
 
@@ -820,9 +806,7 @@ describe('scanRecords', () => {
 		const { records, errors } = scanRecords('1\n2\n3\n4\n5', { limit: 2 })
 		expect(records).toHaveLength(2)
 		expect(errors).toHaveLength(1)
-		const error = errors[0]
-		expect(error).toBeDefined()
-		if (error === undefined) return
+		const error = requireValue(errors[0], 'expected limit-exceeded error')
 		expect(error.code).toBe('LIMIT_EXCEEDED')
 	})
 
@@ -840,9 +824,7 @@ describe('scanRecords', () => {
 		const doubled = scanRecords('"a""b"', { escape: 'backslash' })
 		expect(doubled.records[0]?.fields).toEqual([{ value: 'a"b"', quoted: true }])
 		expect(doubled.errors).toHaveLength(1)
-		const doubledError = doubled.errors[0]
-		expect(doubledError).toBeDefined()
-		if (doubledError === undefined) return
+		const doubledError = requireValue(doubled.errors[0], 'expected bad-quote error')
 		expect(doubledError.code).toBe('BAD_QUOTE')
 	})
 
@@ -907,50 +889,40 @@ describe('deriveHeader', () => {
 describe('buildRow', () => {
 	it('builds an exact-width record with no error', () => {
 		const { records } = scanRecords('1,2')
-		const record = records[0]
-		expect(record).toBeDefined()
-		if (record === undefined) return
+		const record = requireValue(records[0], 'expected scanned record')
 		const result = buildRow(record, ['a', 'b'], resolveParseOptions())
 		expect(result.row).toEqual({ a: '1', b: '2' })
 		expect(result.error).toBeUndefined()
 	})
 
-	it('"collect" pads a short record and collects RAGGED_ROW', () => {
+	it('`"collect"` pads a short record and collects RAGGED_ROW', () => {
 		const { records } = scanRecords('1,2')
-		const record = records[0]
-		expect(record).toBeDefined()
-		if (record === undefined) return
+		const record = requireValue(records[0], 'expected scanned record')
 		const result = buildRow(record, ['a', 'b', 'c'], resolveParseOptions({ ragged: 'collect' }))
 		expect(result.row).toEqual({ a: '1', b: '2', c: undefined })
 		expect(result.error?.code).toBe('RAGGED_ROW')
 		expect(result.error?.context).toEqual({ expected: 3, actual: 2 })
 	})
 
-	it('"collect" truncates a long record and reports dropped values', () => {
+	it('`"collect"` truncates a long record and reports dropped values', () => {
 		const { records } = scanRecords('1,2,3,4')
-		const record = records[0]
-		expect(record).toBeDefined()
-		if (record === undefined) return
+		const record = requireValue(records[0], 'expected scanned record')
 		const result = buildRow(record, ['a', 'b', 'c'], resolveParseOptions({ ragged: 'collect' }))
 		expect(result.row).toEqual({ a: '1', b: '2', c: '3' })
 		expect(result.error?.context).toEqual({ expected: 3, actual: 4, dropped: ['4'] })
 	})
 
-	it('"pad" pads/truncates silently', () => {
+	it('`"pad"` pads or truncates silently', () => {
 		const { records } = scanRecords('1,2')
-		const record = records[0]
-		expect(record).toBeDefined()
-		if (record === undefined) return
+		const record = requireValue(records[0], 'expected scanned record')
 		const result = buildRow(record, ['a', 'b', 'c'], resolveParseOptions({ ragged: 'pad' }))
 		expect(result.row).toEqual({ a: '1', b: '2', c: undefined })
 		expect(result.error).toBeUndefined()
 	})
 
-	it('"error" omits the row, returning only the error', () => {
+	it('`"error"` omits the row and returns only the error', () => {
 		const { records } = scanRecords('1,2')
-		const record = records[0]
-		expect(record).toBeDefined()
-		if (record === undefined) return
+		const record = requireValue(records[0], 'expected scanned record')
 		const result = buildRow(record, ['a', 'b', 'c'], resolveParseOptions({ ragged: 'error' }))
 		expect(result.row).toBeUndefined()
 		expect(result.error?.code).toBe('RAGGED_ROW')

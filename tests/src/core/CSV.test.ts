@@ -44,30 +44,30 @@ describe('CSV — construction', () => {
 describe('CSV — find / filter / reduce', () => {
 	const csv = new CSV('a,b\n1,2\n3,4\n5,6')
 
-	it('find returns the first matching row', () => {
+	it('`find` returns the first matching row', () => {
 		expect(csv.find((row) => row.a === '3')).toEqual({ a: '3', b: '4' })
 	})
 
-	it('find returns undefined when nothing matches', () => {
+	it('`find` returns undefined when nothing matches', () => {
 		expect(csv.find((row) => row.a === 'nope')).toBeUndefined()
 	})
 
-	it('find receives the row index', () => {
+	it('`find` receives the row index', () => {
 		expect(csv.find((_row, index) => index === 2)).toEqual({ a: '5', b: '6' })
 	})
 
-	it('filter collects every matching row, in order', () => {
+	it('`filter` collects every matching row, in order', () => {
 		expect(csv.filter((row) => Number(row.a) > 1)).toEqual([
 			{ a: '3', b: '4' },
 			{ a: '5', b: '6' },
 		])
 	})
 
-	it('filter returns an empty array when nothing matches', () => {
+	it('`filter` returns an empty array when nothing matches', () => {
 		expect(csv.filter(() => false)).toEqual([])
 	})
 
-	it('reduce folds rows in table order, with the index available', () => {
+	it('`reduce` folds rows in table order, with the index available', () => {
 		const indices = csv.reduce<number[]>((accumulator, _row, index) => {
 			accumulator.push(index)
 			return accumulator
@@ -118,16 +118,17 @@ describe('CSV — stream', () => {
 	it('yields exactly the rows, in order, via a reader loop', async () => {
 		const csv = new CSV('a,b\n1,2\n3,4')
 		const reader = csv.stream().getReader()
-		const rows = []
-		while (true) {
-			const result = await reader.read()
-			if (result.done) break
-			rows.push(result.value)
-		}
-		expect(rows).toEqual(csv.rows)
+		const first = await reader.read()
+		const second = await reader.read()
+		const done = await reader.read()
+		expect([first, second, done]).toEqual([
+			{ value: { a: '1', b: '2' }, done: false },
+			{ value: { a: '3', b: '4' }, done: false },
+			{ value: undefined, done: true },
+		])
 	})
 
-	it('each call returns a distinct, fully replayable stream', async () => {
+	it('returns a distinct, fully replayable stream on each call', async () => {
 		const csv = new CSV('a\n1\n2\n3')
 		const first = await collectStream(csv.stream())
 		const second = await collectStream(csv.stream())

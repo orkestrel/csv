@@ -12,7 +12,7 @@ import {
 	parseIntegerCell,
 	parseReal,
 } from '@src/core'
-import { captureError } from '@orkestrel/test'
+import { captureError, requireValue } from '@orkestrel/test'
 import { assertAndNarrow } from '../../setup.js'
 
 // The coercers parsers.ts declares - the `parseCSV` entry point and the flat
@@ -69,17 +69,17 @@ describe('parseBooleanCell', () => {
 })
 
 describe("@orkestrel/contract parsers, compared against this package's own coercers", () => {
-	it('parseInteger("007") reads 7 from @orkestrel/contract; parseIntegerCell("007") reads undefined', () => {
+	it('`parseInteger("007")` reads 7 from `@orkestrel/contract` while `parseIntegerCell` reads undefined', () => {
 		expect(contractParseInteger('007')).toBe(7)
 		expect(parseIntegerCell('007')).toBeUndefined()
 	})
 
-	it('parseNumber("007.5") reads 7.5 from @orkestrel/contract; this package has no parseNumber, and its parseReal refuses the leading zero', () => {
+	it('`parseNumber("007.5")` reads 7.5 from `@orkestrel/contract` while `parseReal` refuses the leading zero', () => {
 		expect(contractParseNumber('007.5')).toBe(7.5)
 		expect(parseReal('007.5')).toBeUndefined()
 	})
 
-	it('parseBoolean("1") and parseBoolean("0") read true/false from @orkestrel/contract; parseBooleanCell reads undefined for both', () => {
+	it('`parseBoolean` reads true for "1" and false for "0" while `parseBooleanCell` reads undefined', () => {
 		expect(contractParseBoolean('1')).toBe(true)
 		expect(contractParseBoolean('0')).toBe(false)
 		expect(parseBooleanCell('1')).toBeUndefined()
@@ -88,34 +88,36 @@ describe("@orkestrel/contract parsers, compared against this package's own coerc
 })
 
 describe('parseCSV', () => {
-	it('handles ragged rows: "collect" pads/drops with context + RAGGED_ROW, positioned at the offending record', () => {
+	it('pads or truncates ragged rows and collects RAGGED_ROW with context when ragged is "collect"', () => {
 		const { table, errors } = parseCSV('a,b,c\n1,2\n1,2,3,4', { ragged: 'collect' })
 		expect(table.rows).toHaveLength(2)
 		expect(table.rows[0]).toEqual({ a: '1', b: '2', c: undefined })
 		expect(table.rows[1]).toEqual({ a: '1', b: '2', c: '3' })
 		expect(errors).toHaveLength(2)
-		const short = errors.find((error) => error.context?.actual === 2)
-		expect(short).toBeDefined()
-		if (short === undefined) return
+		const short = requireValue(
+			errors.find((error) => error.context?.actual === 2),
+			'expected short ragged-row error',
+		)
 		expect(short.code).toBe('RAGGED_ROW')
 		expect(short.context).toEqual({ expected: 3, actual: 2, index: 0 })
 		expect(short.line).toBe(2)
-		const long = errors.find((error) => error.context?.actual === 4)
-		expect(long).toBeDefined()
-		if (long === undefined) return
+		const long = requireValue(
+			errors.find((error) => error.context?.actual === 4),
+			'expected long ragged-row error',
+		)
 		expect(long.code).toBe('RAGGED_ROW')
 		expect(long.context).toEqual({ expected: 3, actual: 4, index: 1, dropped: ['4'] })
 		expect(long.line).toBe(3)
 	})
 
-	it('handles ragged rows: "pad" silently pads/truncates', () => {
+	it('pads or truncates ragged rows silently when ragged is "pad"', () => {
 		const { table, errors } = parseCSV('a,b,c\n1,2\n1,2,3,4', { ragged: 'pad' })
 		expect(errors).toHaveLength(0)
 		expect(table.rows[0]).toEqual({ a: '1', b: '2', c: undefined })
 		expect(table.rows[1]).toEqual({ a: '1', b: '2', c: '3' })
 	})
 
-	it('handles ragged rows: "error" excludes the row and collects RAGGED_ROW', () => {
+	it('excludes ragged rows and collects RAGGED_ROW when ragged is "error"', () => {
 		const { table, errors } = parseCSV('a,b,c\n1,2\n1,2,3,4', { ragged: 'error' })
 		expect(table.rows).toHaveLength(0)
 		expect(errors).toHaveLength(2)
@@ -126,9 +128,7 @@ describe('parseCSV', () => {
 		const { table, errors } = parseCSV('id,id,name\n1,2,3')
 		expect(table.columns).toEqual(['id', 'id_2', 'name'])
 		expect(errors).toHaveLength(1)
-		const error = errors[0]
-		expect(error).toBeDefined()
-		if (error === undefined) return
+		const error = requireValue(errors[0], 'expected duplicate-header error')
 		expect(error.code).toBe('DUPLICATE_HEADER')
 		expect(error.context).toEqual({ name: 'id', index: 1 })
 		expect(error.line).toBe(1)
@@ -138,9 +138,7 @@ describe('parseCSV', () => {
 		const { table, errors } = parseCSV(',b\n1,2')
 		expect(table.columns).toEqual(['column1', 'b'])
 		expect(errors).toHaveLength(1)
-		const error = errors[0]
-		expect(error).toBeDefined()
-		if (error === undefined) return
+		const error = requireValue(errors[0], 'expected empty-header error')
 		expect(error.code).toBe('EMPTY_HEADER')
 		expect(error.context).toEqual({ index: 0 })
 		expect(error.line).toBe(1)
@@ -156,9 +154,7 @@ describe('parseCSV', () => {
 
 	it('never lets a hostile header pollute Object.prototype', () => {
 		const { table } = parseCSV('x,__proto__,constructor\n1,2,3')
-		const row = table.rows[0]
-		expect(row).toBeDefined()
-		if (row === undefined) return
+		const row = requireValue(table.rows[0], 'expected first parsed row')
 		expect(Object.getOwnPropertyDescriptor(row, '__proto__')?.value).toBe('2')
 		expect(row.constructor).toBe('3')
 		const plain: Record<string, unknown> = {}
@@ -195,30 +191,28 @@ describe('parseCSV', () => {
 		])
 	})
 
-	it('limit caps DATA records, not the header — the header is exempt from the cap', () => {
+	it('caps DATA records via limit while exempting the header', () => {
 		const { table, errors } = parseCSV('h1,h2\n1,2\n3,4', { limit: 2 })
 		expect(table.rows).toHaveLength(2)
 		expect(errors.filter((error) => error.code === 'LIMIT_EXCEEDED')).toHaveLength(0)
 	})
 
-	it('limit reports LIMIT_EXCEEDED at the first over-cap DATA record, header exempt', () => {
+	it('reports LIMIT_EXCEEDED at the first over-cap DATA record with header exempt', () => {
 		const { table, errors } = parseCSV('h\na\nb\nc', { limit: 2 })
 		expect(table.rows).toEqual([{ h: 'a' }, { h: 'b' }])
 		const limitErrors = errors.filter((error) => error.code === 'LIMIT_EXCEEDED')
 		expect(limitErrors).toHaveLength(1)
-		const error = limitErrors[0]
-		expect(error).toBeDefined()
-		if (error === undefined) return
+		const error = requireValue(limitErrors[0], 'expected limit-exceeded error')
 		expect(error.line).toBe(4)
 	})
 
-	it('limit with header: false caps records unchanged (no header to exempt)', () => {
+	it('caps records unchanged via limit when header is false', () => {
 		const { table, errors } = parseCSV('a\nb\nc', { header: false, limit: 2 })
 		expect(table.rows).toHaveLength(2)
 		expect(errors.filter((error) => error.code === 'LIMIT_EXCEEDED')).toHaveLength(1)
 	})
 
-	it('an empty-name column runs through the same collision resolver, losing no data', () => {
+	it('resolves an empty-name column through the collision resolver without losing data', () => {
 		const { table, errors } = parseCSV('column2,\nfirst,second')
 		expect(table.columns).toEqual(['column2', 'column2_2'])
 		expect(new Set(table.columns).size).toBe(table.columns.length)
@@ -226,12 +220,10 @@ describe('parseCSV', () => {
 		expect(errors.some((error) => error.code === 'EMPTY_HEADER')).toBe(true)
 	})
 
-	it('strict:true fails fast on a tokenizer error — identical to the first error collected non-strict', () => {
+	it('throws immediately on a tokenizer error when strict is true', () => {
 		const input = 'a,b\nc,"unterminated'
 		const nonStrict = parseCSV(input, { strict: false })
-		const first = nonStrict.errors[0]
-		expect(first).toBeDefined()
-		if (first === undefined) return
+		const first = requireValue(nonStrict.errors[0], 'expected first non-strict tokenizer error')
 		const caught = captureError(() => parseCSV(input, { strict: true }))
 		const thrown = assertAndNarrow(isCSVError, caught)
 		expect(thrown.code).toBe(first.code)
@@ -240,12 +232,10 @@ describe('parseCSV', () => {
 		expect(thrown.offset).toBe(first.offset)
 	})
 
-	it('strict:true fails fast on a table-building error (ragged row, clean tokenize) — identical to non-strict', () => {
+	it('throws immediately on a table-building error when strict is true', () => {
 		const input = 'a,b,c\n1,2'
 		const nonStrict = parseCSV(input, { strict: false, ragged: 'collect' })
-		const first = nonStrict.errors[0]
-		expect(first).toBeDefined()
-		if (first === undefined) return
+		const first = requireValue(nonStrict.errors[0], 'expected first non-strict ragged error')
 		const caught = captureError(() => parseCSV(input, { strict: true, ragged: 'collect' }))
 		const thrown = assertAndNarrow(isCSVError, caught)
 		expect(thrown.code).toBe(first.code)

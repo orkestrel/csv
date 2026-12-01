@@ -16,39 +16,39 @@ describe('columnTypeShape', () => {
 		}
 	})
 
-	it('text: accepts a string, rejects a number', () => {
+	it('`text` accepts a string and rejects a number', () => {
 		const contract = createContract(columnTypeShape('text'))
 		expect(contract.is('x')).toBe(true)
 		expect(contract.is(5)).toBe(false)
 	})
 
-	it('integer: accepts a whole number, rejects a fractional number', () => {
+	it('`integer` accepts a whole number and rejects a fractional number', () => {
 		const contract = createContract(columnTypeShape('integer'))
 		expect(contract.is(5)).toBe(true)
 		expect(contract.is(5.5)).toBe(false)
 	})
 
-	it('real: accepts both whole and fractional numbers, rejects a string', () => {
+	it('`real` accepts both whole and fractional numbers and rejects a string', () => {
 		const contract = createContract(columnTypeShape('real'))
 		expect(contract.is(5)).toBe(true)
 		expect(contract.is(5.5)).toBe(true)
 		expect(contract.is('5.5')).toBe(false)
 	})
 
-	it('boolean: accepts true/false, rejects a truthy number', () => {
+	it('`boolean` accepts true or false and rejects a truthy number', () => {
 		const contract = createContract(columnTypeShape('boolean'))
 		expect(contract.is(true)).toBe(true)
 		expect(contract.is(false)).toBe(true)
 		expect(contract.is(1)).toBe(false)
 	})
 
-	it('json: accepts nested objects and arrays', () => {
+	it('`json` accepts nested objects and arrays', () => {
 		const contract = createContract(columnTypeShape('json'))
 		expect(contract.is({ a: [1, 2, { b: 'x' }] })).toBe(true)
 		expect(contract.is([1, 'x', null])).toBe(true)
 	})
 
-	it('blob: accepts a string (CSV carries blobs as text)', () => {
+	it('`blob` accepts a string (CSV carries blobs as text)', () => {
 		const contract = createContract(columnTypeShape('blob'))
 		expect(contract.is('binary-as-text')).toBe(true)
 		expect(contract.is(5)).toBe(false)

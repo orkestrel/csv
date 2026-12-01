@@ -61,7 +61,7 @@ describe('inferRows', () => {
 		expect(rows).toEqual([{ a: 'x' }, { a: '' }])
 	})
 
-	it('does not mutate the input rows', () => {
+	it('leaves the input rows unmutated', () => {
 		const input = [{ a: '1' }]
 		inferRows(input, ['a'])
 		expect(input).toEqual([{ a: '1' }])
