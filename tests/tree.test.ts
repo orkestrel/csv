@@ -1,6 +1,10 @@
 import {
+	appendMatrixConflict,
 	describeMatrixFinding,
+	dropMatrixRow,
 	filterMatrixDistinct,
+	replaceMatrixOutcome,
+	replaceMatrixWhy,
 	scanMatrix,
 	scanMatrixCases,
 	scanMatrixIdle,
@@ -17,12 +21,8 @@ import {
 	CSV_RAGGED_POLICIES,
 	CSV_SPOKEN_RULES,
 	MATRIX_DIRECTORY,
-	appendMatrixConflict,
 	buildCsvSubject,
 	collectCsvCases,
-	dropMatrixRow,
-	replaceMatrixOutcome,
-	replaceMatrixWhy,
 } from './setupServer.js'
 
 describe('the csv decision matrix', () => {
