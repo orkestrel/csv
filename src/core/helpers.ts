@@ -34,15 +34,17 @@ import {
 } from '@orkestrel/contract'
 import { BOM } from '@orkestrel/codec'
 import { CSVError } from './errors.js'
+import { inferColumnType } from './inferers.js'
+import { parseCSV } from './parsers.js'
 
 // Pure, total helper leaves the parser / renderer compose.
 // Every function here is a functional-core leaf: referentially transparent,
 // touching no external state, and (aside from resolveParseOptions and
 // resolveRenderOptions, which throw on a programmer error) never throwing.
 //
-// Dependency direction: this file is the bottom of the module graph. It
-// imports types, constants, and errors, and nothing else - `parsers.ts` is
-// its only consumer, so an import back from there would be a cycle.
+// Dependency direction: aside from `matchesCSV`, which calls `parseCSV` and
+// `inferColumnType` at runtime inside its body, every function here is a leaf
+// that `parsers.ts` composes without calling back.
 
 /**
  * Validates a delimiter / quote pair shared by both {@link resolveParseOptions}
@@ -920,4 +922,61 @@ export function buildRow(
 		dropped,
 	})
 	return options.ragged === 'error' ? { error } : { row, error }
+}
+
+/**
+ * Checks whether `text` looks like a valid, headered CSV document rather than
+ * prose, JSON, HTML, Markdown, or malformed delimited text.
+ *
+ * @param text - The candidate text to inspect
+ * @returns True if `text` parses cleanly with a valid header, at least two
+ * columns, at least two data rows, uniform column counts, and (for two-column
+ * inputs) at least one non-`'text'` inferred column; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesCSV('id,name\n1,Ada\n2,Grace') // true
+ * matchesCSV('Alice said, hello.\nBob replied, bye.') // false
+ * ```
+ */
+export function matchesCSV(text: string): boolean {
+	if (!isString(text)) return false
+	const source = text.startsWith(BOM) ? text.slice(BOM.length) : text
+	const trimmed = source.trim()
+	if (trimmed === '') return false
+	const leadingNonCSV = new Set(['{', '[', '<', '#', '|'])
+	if (leadingNonCSV.has(trimmed.charAt(0))) return false
+
+	const parsed = parseCSV(text, { strict: false, header: true, ragged: 'error', infer: false })
+	if (parsed.errors.length > 0) return false
+
+	const { columns, rows } = parsed.table
+	if (columns.length < 2 || rows.length < 2) return false
+	if (new Set(columns).size !== columns.length) return false
+
+	const headerPattern = /^[\p{L}_][\p{L}\p{N} _/-]{0,63}$/u
+	for (const column of columns) {
+		if (column === '' || column !== column.trim() || column.length > 64) return false
+		if (leadingNonCSV.has(column.charAt(0)) || column.startsWith(' ')) return false
+		if (/[.?!]$/u.test(column)) return false
+		if (column.split(/\s+/u).length > 4) return false
+		if (!headerPattern.test(column)) return false
+	}
+
+	for (const row of rows) {
+		for (const column of columns) {
+			if (row[column] === undefined) return false
+		}
+	}
+
+	if (columns.length >= 3) return true
+
+	return columns.some((column) => {
+		const values: string[] = []
+		for (const row of rows) {
+			const value = row[column]
+			if (isString(value)) values.push(value)
+		}
+		return inferColumnType(values) !== 'text'
+	})
 }

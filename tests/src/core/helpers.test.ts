@@ -8,6 +8,7 @@ import {
 	isBreakChar,
 	isCSVError,
 	isRowList,
+	matchesCSV,
 	needsQuote,
 	quoteMinimal,
 	quoteNonnumeric,
@@ -926,5 +927,73 @@ describe('buildRow', () => {
 		const result = buildRow(record, ['a', 'b', 'c'], resolveParseOptions({ ragged: 'error' }))
 		expect(result.row).toBeUndefined()
 		expect(result.error?.code).toBe('RAGGED_ROW')
+	})
+})
+
+describe('matchesCSV', () => {
+	it.each([
+		['2-column CSV with integer column', 'id,name\n1,Ada\n2,Grace'],
+		['2-column CSV with real column', 'item,price\nApple,1.5\nBanana,2.25'],
+		['2-column CSV with boolean column', 'name,active\nAda,true\nGrace,false'],
+		['3-column all-text CSV', 'item,color,size\nshirt,red,large\nhat,blue,small'],
+		[
+			'3-column CSV with multi-word headers',
+			'First Name,Last Name,City\nAda,Lovelace,London\nGrace,Hopper,New York',
+		],
+		[
+			'3-column CSV with BOM, CRLF, quoted commas, and trailing newline',
+			'\uFEFFid,name,note\r\n1,"Ada, L.",ok\r\n2,"Grace, H.",done\r\n',
+		],
+	])('accepts %s', (_label, input) => {
+		expect(matchesCSV(input)).toBe(true)
+	})
+
+	it.each([
+		['empty string', ''],
+		['whitespace-only string', '   \n\t  '],
+		['2-line prose with periods', 'Alice said, hello.\nBob replied, bye.'],
+		[
+			'3-line prose with periods and leading spaces',
+			'Alice said, hello.\nBob replied, bye.\nCarol asked, why?',
+		],
+		['single-column lines', 'Line one\nLine two\nLine three'],
+		['1-row 2-column CSV', 'a,b\n1,2'],
+		['1-row 3-column CSV', 'a,b,c\n1,2,3'],
+		['header-only input', 'a,b,c\n'],
+		['2-column all-text input', 'name,note\nAlice,hi\nBob,ok'],
+		['prose headers with leading spaces', 'First, second, third.\nA, B, C.\nD, E, F.'],
+		['first header with leading whitespace', '  a,b,c\n1,2,3\n4,5,6'],
+		['unquoted space after header comma', 'a, b, c\n1,2,3\n4,5,6'],
+		['quoted header with leading space', '" a",b,c\n1,2,3\n4,5,6'],
+		['header ending in a period', 'a,b,c.\n1,2,3\n4,5,6'],
+		['header ending in a question mark', 'a,b,what?\n1,2,3\n4,5,6'],
+		['header ending in an exclamation mark', 'a,b,go!\n1,2,3\n4,5,6'],
+		['header with more than 4 words', 'one two three four five,b,c\n1,2,3\n4,5,6'],
+		['header longer than 64 characters', `${'a'.repeat(65)},b,c\n1,2,3\n4,5,6`],
+		['numeric-only headerless grid', '1,2,3\n4,5,6\n7,8,9'],
+		['header with colon punctuation', 'a:b,c,d\n1,2,3\n4,5,6'],
+		['duplicate header', 'a,a,b\n1,2,3\n4,5,6'],
+		['empty header', ',b,c\n1,2,3\n4,5,6'],
+		['JSON object', '{"a":1,"b":2}'],
+		['JSON array across lines', '[\n  "a,b",\n  "1,2",\n  "3,4"\n]'],
+		['BOM-prefixed JSON object', '\uFEFF{"a":1,"b":2}'],
+		['HTML markup', '<table>\n<tr><td>a,b</td></tr>\n</table>'],
+		['Markdown table', '| a | b |\n| - | - |\n| 1 | 2 |'],
+		['comment-prefixed input', '# a,b,c\n1,2,3\n4,5,6'],
+		['ragged short row', 'a,b,c\n1,2\n3,4,5'],
+		['ragged wide row', 'a,b\n1,2,3\n4,5'],
+		['unclosed quote', 'a,b\n1,"2\n3,4'],
+		['bad quote mid-field', 'a,b\n1,"2"x\n3,4'],
+	])('rejects %s', (_label, input) => {
+		expect(matchesCSV(input)).toBe(false)
+	})
+
+	it.each([
+		['null', null],
+		['undefined', undefined],
+		['number', 42],
+		['object', { a: 1 }],
+	])('rejects non-string %s input', (_label, value) => {
+		expect(Reflect.apply(matchesCSV, undefined, [value])).toBe(false)
 	})
 })
