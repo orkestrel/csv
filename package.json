@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/csv",
-	"version": "0.0.20",
+	"version": "0.0.21",
 	"description": "A typed CSV toolkit — RFC 4180 parsing and rendering with typed rows, dialect control, and structural database interop. Part of the @orkestrel line.",
 	"keywords": [
 		"csv",
@@ -71,8 +71,8 @@
 		"test:setup": "vitest run --config vite.config.ts --no-cache --project setup"
 	},
 	"dependencies": {
-		"@orkestrel/codec": "^0.0.17",
-		"@orkestrel/contract": "^0.0.29"
+		"@orkestrel/codec": "^0.0.18",
+		"@orkestrel/contract": "^0.0.30"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.61.0",
