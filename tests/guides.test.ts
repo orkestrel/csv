@@ -26,7 +26,7 @@ const INTERNAL: readonly string[] = Object.freeze([])
 
 /** The one guide this package sources, whose tagline the README pitch equals. */
 const GUIDE_SPEC = 'guides/csv.md'
-/** The package README whose usage fences the executed cases below transcribe. */
+/** The package README whose usage fences the following executed cases transcribe. */
 const PACKAGE_README = 'README.md'
 
 await new GuideCommand({
@@ -38,21 +38,32 @@ await new GuideCommand({
 	reader: readInventory,
 	runner: createVitest,
 }).execute(async ({ files, report, rows }) => {
-	const { isRecord, parseJSON } = await import('@orkestrel/contract')
+	const { defaultOption, isRecord, isString, parseJSON, resolveOptions } =
+		await import('@orkestrel/contract')
 	const { computeSymbolKey, findMissingSymbols } = await import('@orkestrel/guide')
 	const { captureError, collectStream, requireValue } = await import('@orkestrel/test')
 	const {
+		buildHeaderCSVRow,
 		coerceInferred,
 		columnTypeShape,
 		createCSV,
+		createCSVParser,
+		createCSVWriter,
 		createTableContract,
-		isBreakChar,
 		isCSVError,
-		isRowList,
+		matchesBlankCSVRecord,
+		matchesBreakChar,
+		matchesCSVBooleanColumn,
+		matchesCSVBreakCode,
+		matchesCSVFieldEndCode,
+		matchesCSVNumericColumn,
+		matchesCSVSpaces,
 		parseCSV,
+		refuseCSVOption,
 		renderCSV,
 		resolveParseOptions,
 		scanField,
+		trimCSVSpaces,
 	} = await import('@src/core')
 	const { describe, expect, it } = await import('vitest')
 	const manifest = parseJSON(requireValue(files['package.json'], 'Missing inventory: package.json'))
@@ -259,21 +270,67 @@ await new GuideCommand({
 			expect(guideText).toContain("contract.is({ id: 'x', name: 'Ada' }) // false")
 		})
 
+		it('returns the streaming parser and writer fence values', () => {
+			const parser = createCSVParser()
+			expect(parser.parse('name,age\nAda,')).toEqual([])
+			expect(parser.parse('36\n')).toEqual([{ name: 'Ada', age: '36' }])
+			expect(parser.flush()).toEqual([])
+			parser.clear()
+
+			const writer = createCSVWriter()
+			expect(writer.write([{ name: 'Ada', age: 36 }])).toBe('name,age\r\nAda,36\r\n')
+			writer.clear()
+			expect(guideText).toContain("parser.parse('name,age\\nAda,') // []")
+			expect(guideText).toContain("parser.parse('36\\n') // [{ name: 'Ada', age: '36' }]")
+			expect(guideText).toContain('parser.flush() // []')
+			expect(guideText).toContain(
+				"writer.write([{ name: 'Ada', age: 36 }]) // 'name,age\\r\\nAda,36\\r\\n'",
+			)
+		})
+
 		it('returns the documented values from the tokenizer-leaf fence', () => {
 			const scan = scanField('ab,c', { offset: 0, line: 1, column: 1 }, resolveParseOptions())
+			const faulted = refuseCSVOption(
+				{ key: 'quote', reason: 'invalid', path: ['quote'] },
+				'CSVParser',
+			)
+			const safe = resolveOptions(
+				{},
+				{ delimiter: defaultOption(isString, ',') },
+				{ door: 'CSVParser', refuse: (fault) => refuseCSVOption(fault, 'CSVParser') },
+			)
 
-			expect(isBreakChar('\n')).toBe(true)
-			expect(isBreakChar('a')).toBe(false)
+			expect(matchesBreakChar('\n')).toBe(true)
+			expect(matchesBreakChar('a')).toBe(false)
+			expect(matchesCSVBreakCode(10)).toBe(true)
+			expect(matchesCSVFieldEndCode(44, 44)).toBe(true)
+			expect(matchesCSVSpaces('  \t', 0, 3)).toBe(true)
+			expect(trimCSVSpaces(' Ada ')).toBe('Ada')
+			expect(matchesBlankCSVRecord([{ value: '', quoted: false }])).toBe(true)
+			expect(buildHeaderCSVRow(['a', 'b'])).toEqual({ a: 'a', b: 'b' })
+			expect(matchesCSVBooleanColumn(['true', 'false'])).toBe(true)
+			expect(matchesCSVNumericColumn(['1', '2.5'])).toBe(true)
+			expect(faulted.code).toBe('INVALID_OPTION')
+			expect(safe).toEqual({ delimiter: ',' })
 			expect(scan.field).toEqual({ value: 'ab', quoted: false })
 			expect(coerceInferred('42', 'integer')).toBe(42)
-			expect(isRowList([{ a: 1 }])).toBe(true)
-			expect(isRowList({ columns: ['a'], rows: [{ a: 1 }] })).toBe(false)
-			expect(guideText).toContain("isBreakChar('\\n') // true")
-			expect(guideText).toContain("isBreakChar('a') // false")
+
+			expect(guideText).toContain("matchesBreakChar('\\n') // true")
+			expect(guideText).toContain("matchesBreakChar('a') // false")
+			expect(guideText).toContain('matchesCSVBreakCode(10) // true')
+			expect(guideText).toContain('matchesCSVFieldEndCode(44, 44) // true')
+			expect(guideText).toContain("matchesCSVSpaces('  \\t', 0, 3) // true")
+			expect(guideText).toContain("trimCSVSpaces(' Ada ') // 'Ada'")
+			expect(guideText).toContain("matchesBlankCSVRecord([{ value: '', quoted: false }]) // true")
+			expect(guideText).toContain("buildHeaderCSVRow(['a', 'b']) // { a: 'a', b: 'b' }")
+			expect(guideText).toContain("matchesCSVBooleanColumn(['true', 'false']) // true")
+			expect(guideText).toContain("matchesCSVNumericColumn(['1', '2.5']) // true")
+			expect(guideText).toContain(
+				"refuseCSVOption({ key: 'quote', reason: 'invalid', path: ['quote'] }, 'CSVParser').code // 'INVALID_OPTION'",
+			)
+			expect(guideText).toContain("// { delimiter: ',' }")
 			expect(guideText).toContain("scan.field // { value: 'ab', quoted: false }")
 			expect(guideText).toContain("coerceInferred('42', 'integer') // 42")
-			expect(guideText).toContain('isRowList([{ a: 1 }]) // true')
-			expect(guideText).toContain("isRowList({ columns: ['a'], rows: [{ a: 1 }] }) // false")
 		})
 
 		it('parses the README usage fence into inferred rows', () => {
@@ -291,6 +348,22 @@ await new GuideCommand({
 
 			expect(renderCSV(csv.table)).toBe('id,name\r\n1,Ada\r\n2,Grace')
 			expect(readmeText).toContain("// 'id,name\\r\\n1,Ada\\r\\n2,Grace'")
+		})
+
+		it('runs the README streaming parser and writer usage fence', () => {
+			const parser = createCSVParser()
+			expect(parser.parse('id,name\n1,')).toEqual([])
+			expect(parser.parse('Ada\n')).toEqual([{ id: '1', name: 'Ada' }])
+			expect(parser.flush()).toEqual([])
+
+			const writer = createCSVWriter()
+			expect(writer.write([{ id: 1, name: 'Ada' }])).toBe('id,name\r\n1,Ada\r\n')
+			expect(readmeText).toContain("parser.parse('id,name\\n1,') // []")
+			expect(readmeText).toContain("parser.parse('Ada\\n') // [{ id: '1', name: 'Ada' }]")
+			expect(readmeText).toContain('parser.flush() // []')
+			expect(readmeText).toContain(
+				"writer.write([{ id: 1, name: 'Ada' }]) // 'id,name\\r\\n1,Ada\\r\\n'",
+			)
 		})
 
 		it('positions the README error fence at its documented code and line', () => {

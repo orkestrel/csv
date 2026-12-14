@@ -1,26 +1,15 @@
-import type { CSVParseResult, ParseOptions, CSVRow } from './types.js'
-import {
-	BOOLEAN_FALSE,
-	BOOLEAN_TRUE,
-	CANONICAL_INTEGER_PATTERN,
-	MAX_ERRORS,
-	REAL_PATTERN,
-} from './constants.js'
+import type { CSVParseResult, ParseOptions } from './types.js'
+import { isBoolean, isNumber, pickDefined } from '@orkestrel/contract'
+import { MAX_ERRORS } from './constants.js'
 import { CSVError } from './errors.js'
 import { buildRow, deriveHeader, scanRecords, resolveParseOptions } from './helpers.js'
-import { inferRows } from './inferers.js'
+import { coerceInferred, inferRows } from './inferers.js'
 
 // The coercer kind file, whose exported functions all carry the `parse`
-// prefix: the table-building spine `parseCSV`, which composes the tokenizer
-// and table-builder leaves that live in `helpers.ts`, and the flat cell
-// coercers every inferred column value passes through.
+// prefix: the table-building spine `parseCSV` and the cell coercers delegating
+// to `coerceInferred` in `inferers.ts`.
 //
-// Dependency direction: `helpers.ts` is the leaf beneath this file and never
-// imports back. `inferers.ts` sits between the two - it consumes the flat
-// coercers below and `parseCSV` consumes `inferRows` above, so the two files
-// import each other. Both edges resolve at call time inside a function body,
-// never at module initialization, so neither module reads a binding the other
-// has not yet defined.
+// Dependency direction: strictly acyclic over `helpers.ts` and `inferers.ts`.
 
 /**
  * Parses `input` into a typed {@link CSVParseResult} — header mapping,
@@ -29,8 +18,8 @@ import { inferRows } from './inferers.js'
  * {@link inferRows}.
  *
  * @remarks
- * Every row is built with a null prototype (see {@link buildRow}), so a
- * hostile header name (`__proto__`, `constructor`, `prototype`) becomes a
+ * Every row is built with a null prototype (see {@link buildRow}), so an
+ * untrusted header name (`__proto__`, `constructor`, `prototype`) becomes a
  * plain own property that can never reach `Object.prototype`.
  * `options.limit` caps the number of DATA records — the header record (when
  * `header: true`) is exempt from the cap. `strict: true` throws at the point
@@ -46,21 +35,24 @@ import { inferRows } from './inferers.js'
  * @param input - The raw CSV text (BOM optional)
  * @param options - Parse options (see {@link resolveParseOptions})
  * @returns The parsed table plus any errors collected
- * @throws {CSVError} `INVALID_OPTION` - see {@link resolveParseOptions}; or,
- * when `strict` is `true`, the first collected parse error
+ * @throws {CSVError} Thrown when parse options fail validation (code
+ * `'INVALID_OPTION'`; see {@link resolveParseOptions}), or when `strict` is
+ * `true` on the first collected parse error
  *
  * @example
  * ```ts
+ * import { parseCSV } from '@orkestrel/csv'
+ *
  * parseCSV('a,b\n1,2').table // { columns: ['a', 'b'], rows: [{ a: '1', b: '2' }] }
  * ```
  */
 export function parseCSV(input: string, options?: ParseOptions): CSVParseResult {
 	const resolved = resolveParseOptions(options)
-	// `limit` caps DATA records (see TSDoc above), but `scanRecords` caps RAW
+	// `limit` caps DATA records (see TSDoc), and `scanRecords` caps RAW
 	// records header-agnostically - with `header: true` the header would
 	// otherwise consume one slot from the cap. Bump the raw limit by one to
 	// exempt the header record; `header: false` passes `options` through
-	// unchanged since there is no header to exempt.
+	// unchanged when there is no header to exempt.
 	const readOptions =
 		resolved.header && resolved.limit > 0 ? { ...options, limit: resolved.limit + 1 } : options
 	const { records, errors: tokenErrors } = scanRecords(input, readOptions)
@@ -70,37 +62,31 @@ export function parseCSV(input: string, options?: ParseOptions): CSVParseResult 
 		if (firstTokenError !== undefined) throw firstTokenError
 	}
 
-	const errors: CSVError[] = [...tokenErrors]
-
 	const header = deriveHeader(records, resolved)
 	if (resolved.strict) {
 		const firstHeaderError = header.errors[0]
 		if (firstHeaderError !== undefined) throw firstHeaderError
 	}
-	for (const error of header.errors) {
-		if (errors.length < MAX_ERRORS) errors.push(error)
-	}
 
-	const rows: CSVRow[] = []
-	header.body.forEach((record, index) => {
+	const built = header.body.map((record, index) => {
 		const result = buildRow(record, header.columns, resolved)
-		if (result.row !== undefined) rows.push(result.row)
-		if (result.error !== undefined) {
-			const error = new CSVError(
-				result.error.code,
-				result.error.message,
-				{
-					...(result.error.line !== undefined ? { line: result.error.line } : {}),
-					...(result.error.column !== undefined ? { column: result.error.column } : {}),
-					...(result.error.offset !== undefined ? { offset: result.error.offset } : {}),
-				},
-				{ ...result.error.context, index },
-			)
-			if (resolved.strict) throw error
-			if (errors.length < MAX_ERRORS) errors.push(error)
-		}
+		if (result.error === undefined) return result
+		const error = new CSVError(result.error.message, {
+			code: result.error.code,
+			location: pickDefined({
+				line: result.error.line,
+				column: result.error.column,
+				offset: result.error.offset,
+			}),
+			context: { ...result.error.context, index },
+		})
+		if (resolved.strict) throw error
+		return { row: result.row, error }
 	})
 
+	const rowErrors = built.flatMap((entry) => (entry.error === undefined ? [] : [entry.error]))
+	const rows = built.flatMap((entry) => (entry.row === undefined ? [] : [entry.row]))
+	const errors = [...tokenErrors, ...header.errors, ...rowErrors].slice(0, MAX_ERRORS)
 	const finalRows = resolved.infer ? inferRows(rows, header.columns) : rows
 
 	return { table: { columns: header.columns, rows: finalRows }, errors }
@@ -123,14 +109,15 @@ export function parseCSV(input: string, options?: ParseOptions): CSVParseResult 
  *
  * @example
  * ```ts
+ * import { parseIntegerCell } from '@orkestrel/csv'
+ *
  * parseIntegerCell('42')  // 42
  * parseIntegerCell('007') // undefined
  * ```
  */
 export function parseIntegerCell(value: string): number | undefined {
-	if (!CANONICAL_INTEGER_PATTERN.test(value)) return undefined
-	const number = Number(value)
-	return Number.isSafeInteger(number) ? number : undefined
+	const parsed = coerceInferred(value, 'integer')
+	return isNumber(parsed) ? parsed : undefined
 }
 
 /**
@@ -149,13 +136,15 @@ export function parseIntegerCell(value: string): number | undefined {
  *
  * @example
  * ```ts
+ * import { parseReal } from '@orkestrel/csv'
+ *
  * parseReal('3.14') // 3.14
  * parseReal('42')   // 42
  * ```
  */
 export function parseReal(value: string): number | undefined {
-	if (CANONICAL_INTEGER_PATTERN.test(value)) return parseIntegerCell(value)
-	return REAL_PATTERN.test(value) ? Number(value) : undefined
+	const parsed = coerceInferred(value, 'real')
+	return isNumber(parsed) ? parsed : undefined
 }
 
 /**
@@ -173,12 +162,13 @@ export function parseReal(value: string): number | undefined {
  *
  * @example
  * ```ts
+ * import { parseBooleanCell } from '@orkestrel/csv'
+ *
  * parseBooleanCell('true')  // true
  * parseBooleanCell('True')  // undefined
  * ```
  */
 export function parseBooleanCell(value: string): boolean | undefined {
-	if (value === BOOLEAN_TRUE) return true
-	if (value === BOOLEAN_FALSE) return false
-	return undefined
+	const parsed = coerceInferred(value, 'boolean')
+	return isBoolean(parsed) ? parsed : undefined
 }

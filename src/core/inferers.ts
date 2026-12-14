@@ -6,17 +6,15 @@ import {
 	CANONICAL_INTEGER_PATTERN,
 	REAL_PATTERN,
 } from './constants.js'
-import { parseBooleanCell, parseIntegerCell, parseReal } from './parsers.js'
+import { matchesCSVBooleanColumn, matchesCSVNumericColumn } from './helpers.js'
 
 // The value inferers: everything that reads raw cell text and decides what
 // type it carries. `inferColumnType` rules one column, `coerceInferred`
-// applies that ruling to one cell, and `inferRows` composes both over a whole
-// built row set.
+// applies canonical integer, decimal, and boolean coercion to one cell, and
+// `inferRows` composes both over a built row set.
 //
-// Dependency direction: this file consumes the flat cell coercers
-// `parsers.ts` owns, and `parseCSV` consumes `inferRows` from here, so the two
-// files import each other. Both edges resolve at call time inside a function
-// body, never at module initialization.
+// Dependency direction: depends strictly downward on `types.ts`, `constants.ts`,
+// and `helpers.ts` with zero mutual imports back to `parsers.ts`.
 
 /**
  * Infers a whole column's {@link ColumnType} conservatively from its raw
@@ -34,6 +32,8 @@ import { parseBooleanCell, parseIntegerCell, parseReal } from './parsers.js'
  *
  * @example
  * ```ts
+ * import { inferColumnType } from '@orkestrel/csv'
+ *
  * inferColumnType(['1', '2', '3'])     // 'integer'
  * inferColumnType(['1', '2.5'])        // 'real'
  * inferColumnType(['true', 'false'])   // 'boolean'
@@ -43,41 +43,49 @@ import { parseBooleanCell, parseIntegerCell, parseReal } from './parsers.js'
 export function inferColumnType(values: readonly string[]): ColumnType {
 	const cells = values.filter((value) => value !== '')
 	if (cells.length === 0) return 'text'
-
-	if (cells.every((value) => value === BOOLEAN_TRUE || value === BOOLEAN_FALSE)) return 'boolean'
-
-	if (
-		cells.some((value) =>
-			CANONICAL_INTEGER_PATTERN.test(value)
-				? !Number.isSafeInteger(Number(value))
-				: !REAL_PATTERN.test(value),
-		)
-	)
-		return 'text'
-	const hasDecimal = cells.some((value) => !CANONICAL_INTEGER_PATTERN.test(value))
-	return hasDecimal ? 'real' : 'integer'
+	if (matchesCSVBooleanColumn(cells)) return 'boolean'
+	if (!matchesCSVNumericColumn(cells)) return 'text'
+	return cells.some((value) => !CANONICAL_INTEGER_PATTERN.test(value)) ? 'real' : 'integer'
 }
 
 /**
  * Coerces one string cell to `type`'s typed representation — the exhaustive
- * per-cell dispatch {@link inferRows} applies once a column's type is known.
+ * per-cell dispatch {@link inferRows} applies after a column's type is known.
  *
  * @param value - The raw cell text
  * @param type - The column's inferred {@link ColumnType} (never `'json'` /
  * `'blob'` — those are never inferred, and pass through unchanged like
  * `'text'`)
- * @returns The typed value, through {@link parseIntegerCell} / {@link parseReal} /
- * {@link parseBooleanCell}; `value` unchanged for `'text'` (or the unreachable
- * `'json'` / `'blob'`)
+ * @returns The canonical integer, real, or boolean for `'integer'`, `'real'`,
+ * or `'boolean'` (or `undefined` when `value` fails that type's grammar or
+ * safe-integer bounds), or `value` unchanged for `'text'`, `'json'`, or `'blob'`
+ *
+ * @example
+ * ```ts
+ * import { coerceInferred } from '@orkestrel/csv'
+ *
+ * coerceInferred('42', 'integer') // 42
+ * coerceInferred('true', 'boolean') // true
+ * ```
  */
 export function coerceInferred(value: string, type: ColumnType): unknown {
 	switch (type) {
-		case 'integer':
-			return parseIntegerCell(value)
-		case 'real':
-			return parseReal(value)
+		case 'integer': {
+			if (!CANONICAL_INTEGER_PATTERN.test(value)) return undefined
+			const number = Number(value)
+			return Number.isSafeInteger(number) ? number : undefined
+		}
+		case 'real': {
+			if (CANONICAL_INTEGER_PATTERN.test(value)) {
+				const number = Number(value)
+				return Number.isSafeInteger(number) ? number : undefined
+			}
+			return REAL_PATTERN.test(value) ? Number(value) : undefined
+		}
 		case 'boolean':
-			return parseBooleanCell(value)
+			if (value === BOOLEAN_TRUE) return true
+			if (value === BOOLEAN_FALSE) return false
+			return undefined
 		case 'text':
 		case 'json':
 		case 'blob':
@@ -101,16 +109,16 @@ export function coerceInferred(value: string, type: ColumnType): unknown {
  *
  * @example
  * ```ts
+ * import { inferRows } from '@orkestrel/csv'
+ *
  * inferRows([{ a: '1' }, { a: '2' }], ['a']) // [{ a: 1 }, { a: 2 }]
  * ```
  */
 export function inferRows(rows: readonly CSVRow[], columns: readonly string[]): readonly CSVRow[] {
 	const types = columns.map((column) => {
-		const values: string[] = []
-		for (const row of rows) {
-			const value = row[column]
-			if (isString(value)) values.push(value)
-		}
+		const values = rows
+			.map((row) => row[column])
+			.filter((value): value is string => isString(value))
 		return inferColumnType(values)
 	})
 

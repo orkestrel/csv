@@ -28,11 +28,11 @@ import { deriveShapes } from './shapers.js'
  *
  * @example
  * ```ts
- * import { CSV } from '@src/core'
+ * import { CSV } from '@orkestrel/csv'
  *
  * const csv = new CSV('a,b\n1,2\n3,4', { infer: true })
  * const doubled = csv.map((row) => ({ ...row, a: Number(row.a) * 2 }))
- * doubled.rows // [{ a: 2, b: '2' }, { a: 6, b: '4' }]
+ * doubled.rows // [{ a: 2, b: 2 }, { a: 6, b: 4 }]
  * ```
  */
 export class CSV implements CSVInterface {
@@ -179,8 +179,8 @@ export class CSV implements CSVInterface {
 	 *
 	 * @param options - See {@link ExportOptions}
 	 * @returns The `{ key, columns, schema }` export
-	 * @throws {CSVError} `INVALID_OPTION` when the resolved key is not one of
-	 * `table.columns` (including the empty-table case)
+	 * @throws {CSVError} Thrown when the resolved key is not one of
+	 * `table.columns` (including the empty-table case), with code `'INVALID_OPTION'`
 	 *
 	 * @example
 	 * ```ts
@@ -190,10 +190,9 @@ export class CSV implements CSVInterface {
 	export(options?: ExportOptions): TableExport {
 		const key = options?.key ?? this.#result.table.columns[0]
 		if (key === undefined || !this.#result.table.columns.includes(key))
-			throw new CSVError(
-				'INVALID_OPTION',
-				`export key '${String(key)}' is not one of the table's columns`,
-			)
+			throw new CSVError(`export key '${String(key)}' is not one of the table's columns`, {
+				code: 'INVALID_OPTION',
+			})
 		const columns = options?.columns ?? deriveShapes(this.#result.table)
 		const schema = createContract(objectShape(columns)).schema
 		return { key, columns, schema }

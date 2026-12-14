@@ -1,9 +1,16 @@
-import type { MatrixCase, MatrixSubject } from '@orkestrel/test'
-import type { EscapeStyle, QuoteStyle, RaggedPolicy } from '@src/core'
+import type { MatrixCase, MatrixSubject, MatrixTransitionOptions } from '@orkestrel/test'
+import type {
+	CSVParserInterface,
+	CSVParserState,
+	EscapeStyle,
+	QuoteStyle,
+	RaggedPolicy,
+} from '@src/core'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { captureError, resolveRoot } from '@orkestrel/test'
 import {
+	CSVParser,
 	buildRow,
 	deriveHeader,
 	isCSVError,
@@ -339,24 +346,39 @@ export function collectCsvCases(): readonly MatrixCase[] {
 		},
 	})
 
-	const invalidOpt = captureError(() => resolveParseOptions({ delimiter: 'xx' }))
+	const badDelim = captureError(() => resolveParseOptions({ delimiter: 'xx' }))
+	const emptyComment = captureError(() => resolveParseOptions({ comment: '' }))
+	const negativeLimit = captureError(() => resolveParseOptions({ limit: -1 }))
+	const allInvalidOption =
+		isCSVError(badDelim) &&
+		badDelim.code === 'INVALID_OPTION' &&
+		isCSVError(emptyComment) &&
+		emptyComment.code === 'INVALID_OPTION' &&
+		isCSVError(negativeLimit) &&
+		negativeLimit.code === 'INVALID_OPTION'
 	cases.push({
 		label: 'dialect/invalidOption',
 		subject: buildCsvSubject({ area: 'dialect', condition: 'invalidOption' }),
 		observed: {
-			behavior: isCSVError(invalidOpt) ? 'rejected' : 'accepted',
-			errorCode: isCSVError(invalidOpt) ? invalidOpt.code : 'clear',
+			behavior: allInvalidOption ? 'rejected' : 'accepted',
+			errorCode: allInvalidOption ? 'INVALID_OPTION' : 'clear',
 		},
 	})
 
 	// Render cases
 	for (const quotes of CSV_QUOTE_STYLES) {
 		const delimOut = renderCSV([{ a: 'x,y' }], { header: false, quotes })
+		const quoteOut = renderCSV([{ a: 'x"y' }], { header: false, quotes })
+		const crOut = renderCSV([{ a: 'x\ry' }], { header: false, quotes })
+		const lfOut = renderCSV([{ a: 'x\ny' }], { header: false, quotes })
 		cases.push({
 			label: `render/${quotes}/delimiterInField`,
 			subject: buildCsvSubject({ area: 'render', quotes, condition: 'delimiterInField' }),
 			observed: {
-				behavior: delimOut === '"x,y"' ? 'quoted' : 'plain',
+				behavior:
+					delimOut === '"x,y"' && quoteOut === '"x""y"' && crOut === '"x\ry"' && lfOut === '"x\ny"'
+						? 'quoted'
+						: 'plain',
 				errorCode: 'clear',
 			},
 		})
@@ -412,5 +434,393 @@ export function collectCsvCases(): readonly MatrixCase[] {
 		},
 	})
 
+	return cases
+}
+
+/** Lists every {@link CSVParserState} modeled by `tests/fixtures/matrices/stream.md`. */
+export const STREAM_STATES: readonly CSVParserState[] = Object.freeze([
+	'idle',
+	'commentHead',
+	'comment',
+	'fieldStart',
+	'unquoted',
+	'quoted',
+	'quotedEscape',
+	'quoteClose',
+	'discardingCommentHead',
+	'discardingComment',
+	'discardingFieldStart',
+	'discarding',
+	'discardingQuoted',
+	'discardingQuotedEscape',
+	'discardingQuoteClose',
+	'stopped',
+])
+
+/** Lists every event modeled by `tests/fixtures/matrices/stream.md`. */
+export const STREAM_EVENTS: readonly string[] = Object.freeze([
+	'emptyChunk',
+	'nonString',
+	'commentChar',
+	'quoteChar',
+	'backslash',
+	'delimiter',
+	'plainChar',
+	'lineBreak',
+	'recordCapBreak',
+	'limitOverflow',
+	'flush',
+	'clear',
+])
+
+/** Lists every comment prefix match outcome modeled by `tests/fixtures/matrices/stream.md`. */
+export const STREAM_PREFIXES: readonly string[] = Object.freeze(['match', 'full', 'miss'])
+
+/** Lists every {@link EscapeStyle} modeled by `tests/fixtures/matrices/stream.md`. */
+export const STREAM_ESCAPES: readonly EscapeStyle[] = Object.freeze(['double', 'backslash'])
+
+/** Lists every lookahead window cap modeled by `tests/fixtures/matrices/stream.md`. */
+export const STREAM_CAPS: readonly string[] = Object.freeze(['open', 'eof'])
+
+/** Lists every incoming token class modeled by `tests/fixtures/matrices/stream.md` for `limitOverflow`. */
+export const STREAM_TOKENS: readonly string[] = Object.freeze([
+	'plain',
+	'delimiter',
+	'quote',
+	'backslash',
+	'comment',
+])
+
+/** Pairs prose concepts in `stream.md` `why` cells with their condition columns. */
+export const STREAM_SPOKEN_RULES: ReadonlyArray<readonly [RegExp, readonly string[]]> =
+	Object.freeze([
+		[/\bempty chunk\b/u, ['event']],
+		[/\bnon-string chunk\b/u, ['event']],
+		[/\bflush\b/u, ['event']],
+		[/\bclear\b/u, ['event']],
+		[/\bcommentHead\b/u, ['from', 'event']],
+		[/\bdiscardingCommentHead\b/u, ['from', 'event']],
+		[/\bdouble escape\b|\bbackslash escape\b/u, ['escape']],
+	])
+
+/** Declares state-transition verification options for `tests/fixtures/matrices/stream.md`. */
+export const STREAM_TRANSITION_OPTIONS: MatrixTransitionOptions = Object.freeze({
+	states: [...STREAM_STATES],
+	events: [...STREAM_EVENTS],
+	initial: ['idle'],
+	guards: [
+		{ prefix: 'match', escape: 'double', cap: 'open', token: 'plain' },
+		{ prefix: 'match', escape: 'double', cap: 'open', token: 'delimiter' },
+		{ prefix: 'match', escape: 'double', cap: 'open', token: 'quote' },
+		{ prefix: 'match', escape: 'double', cap: 'eof', token: 'quote' },
+		{ prefix: 'match', escape: 'backslash', cap: 'open', token: 'quote' },
+		{ prefix: 'match', escape: 'backslash', cap: 'eof', token: 'quote' },
+		{ prefix: 'match', escape: 'double', cap: 'open', token: 'backslash' },
+		{ prefix: 'match', escape: 'backslash', cap: 'open', token: 'backslash' },
+		{ prefix: 'match', escape: 'double', cap: 'open', token: 'comment' },
+		{ prefix: 'full', escape: 'double', cap: 'open', token: 'comment' },
+		{ prefix: 'miss', escape: 'double', cap: 'open', token: 'comment' },
+	],
+})
+
+/** Builds a complete {@link MatrixSubject} for `tests/fixtures/matrices/stream.md`. */
+export function buildStreamSubject(fields: Partial<MatrixSubject>): MatrixSubject {
+	return {
+		from: 'idle',
+		event: 'emptyChunk',
+		prefix: 'match',
+		escape: 'double',
+		cap: 'open',
+		token: 'plain',
+		...fields,
+	}
+}
+
+/** Constructs a live {@link CSVParser} positioned in `state` before exercising `event`. */
+export function createStreamParserInState(
+	state: CSVParserState,
+	escape: EscapeStyle,
+	event: string,
+	prefix: string,
+	token = 'plain',
+): CSVParserInterface {
+	const forCap = event === 'recordCapBreak'
+	const forOverflow = event === 'limitOverflow'
+	const limit = forCap ? 1 : 0
+	const checkComment = event === 'commentChar' || (event === 'limitOverflow' && token === 'comment')
+
+	switch (state) {
+		case 'idle': {
+			const comment =
+				checkComment && prefix === 'miss' ? '@#' : checkComment && prefix === 'full' ? '#' : '##'
+			const parser = new CSVParser({
+				comment,
+				escape,
+				limit,
+				...(forOverflow ? { record: { limit: 1 } } : {}),
+			})
+			if (forCap) parser.parse('a\n1\n')
+			return parser
+		}
+		case 'commentHead': {
+			const comment = checkComment && prefix === 'match' ? '###' : '##'
+			const parser = new CSVParser({
+				comment,
+				escape,
+				limit,
+				...(forOverflow ? { record: { limit: 1 } } : {}),
+			})
+			if (forCap) parser.parse('a\n1\n')
+			parser.parse('#')
+			return parser
+		}
+		case 'comment': {
+			const parser = new CSVParser({
+				comment: '#',
+				escape,
+				limit,
+				...(forOverflow ? { record: { limit: 2 } } : {}),
+			})
+			if (forCap) parser.parse('a\n1\n')
+			parser.parse('#a')
+			return parser
+		}
+		case 'fieldStart': {
+			const parser = new CSVParser({
+				escape,
+				limit,
+				...(forOverflow ? { record: { limit: 2 } } : {}),
+			})
+			if (forCap) parser.parse('a,b\n1,2\n')
+			parser.parse('v,')
+			return parser
+		}
+		case 'unquoted': {
+			const parser = new CSVParser({
+				escape,
+				limit,
+				...(forOverflow ? { record: { limit: 2 } } : {}),
+			})
+			if (forCap) parser.parse('a\n1\n')
+			parser.parse('ab')
+			return parser
+		}
+		case 'quoted': {
+			const parser = new CSVParser({
+				escape,
+				limit,
+				...(forOverflow ? { record: { limit: 2 } } : {}),
+			})
+			if (forCap) parser.parse('a\n1\n')
+			parser.parse('"a')
+			return parser
+		}
+		case 'quotedEscape': {
+			const parser = new CSVParser({
+				escape: 'backslash',
+				limit,
+				...(forOverflow ? { record: { limit: 3 } } : {}),
+			})
+			if (forCap) parser.parse('a\n1\n')
+			parser.parse('"a\\')
+			return parser
+		}
+		case 'quoteClose': {
+			const parser = new CSVParser({
+				escape: 'double',
+				limit,
+				...(forOverflow ? { record: { limit: 3 } } : {}),
+			})
+			if (forCap) parser.parse('a\n1\n')
+			parser.parse('"a"')
+			return parser
+		}
+		case 'discardingCommentHead': {
+			const comment = checkComment && prefix === 'match' ? '####' : '###'
+			const parser = new CSVParser({ comment, escape, limit, record: { limit: 1 } })
+			if (forCap) parser.parse('a\n1\n')
+			captureError(() => parser.parse('##'))
+			return parser
+		}
+		case 'discardingComment': {
+			const parser = new CSVParser({ comment: '#', escape, limit, record: { limit: 2 } })
+			if (forCap) parser.parse('a\n1\n')
+			captureError(() => parser.parse('#abc'))
+			return parser
+		}
+		case 'discardingFieldStart': {
+			const parser = new CSVParser({ escape, limit, record: { limit: 3 } })
+			if (forCap) parser.parse('a,b\n1,2\n')
+			captureError(() => parser.parse('abc,'))
+			return parser
+		}
+		case 'discarding': {
+			const parser = new CSVParser({ escape, limit, record: { limit: 2 } })
+			if (forCap) parser.parse('a\n1\n')
+			captureError(() => parser.parse('abc'))
+			return parser
+		}
+		case 'discardingQuoted': {
+			const parser = new CSVParser({ escape, limit, record: { limit: 2 } })
+			if (forCap) parser.parse('a\n1\n')
+			captureError(() => parser.parse('"ab'))
+			return parser
+		}
+		case 'discardingQuotedEscape': {
+			const parser = new CSVParser({ escape: 'backslash', limit, record: { limit: 2 } })
+			if (forCap) parser.parse('a\n1\n')
+			captureError(() => parser.parse('"a\\'))
+			return parser
+		}
+		case 'discardingQuoteClose': {
+			const parser = new CSVParser({ escape: 'double', limit, record: { limit: 2 } })
+			if (forCap) parser.parse('a\n1\n')
+			captureError(() => parser.parse('"a"'))
+			return parser
+		}
+		case 'stopped': {
+			const parser = new CSVParser({ escape, limit: 1 })
+			parser.parse('a\n1\n2\n')
+			return parser
+		}
+	}
+}
+
+/** Sends the input or lifecycle `event` to a live {@link CSVParser}, swallowing expected throws. */
+export function applyStreamEvent(
+	parser: CSVParserInterface,
+	state: CSVParserState,
+	event: string,
+	prefix: string,
+	escape: EscapeStyle,
+	cap: string,
+	token = 'plain',
+): void {
+	switch (event) {
+		case 'emptyChunk':
+			parser.parse('')
+			return
+		case 'nonString':
+			captureError(() => Reflect.apply(parser.parse, parser, [42]))
+			return
+		case 'commentChar':
+			if ((state === 'commentHead' || state === 'discardingCommentHead') && prefix === 'miss') {
+				parser.parse('x')
+				return
+			}
+			parser.parse('#')
+			return
+		case 'quoteChar':
+			if (escape === 'double' && cap === 'open' && state === 'quoted') {
+				parser.parse('""')
+				return
+			}
+			if (escape === 'double' && cap === 'open' && state === 'discardingQuoted') {
+				parser.parse('"x')
+				return
+			}
+			parser.parse('"')
+			return
+		case 'backslash':
+			parser.parse('\\')
+			return
+		case 'delimiter':
+			parser.parse(',')
+			return
+		case 'plainChar':
+			parser.parse('x')
+			return
+		case 'lineBreak':
+		case 'recordCapBreak':
+			parser.parse('\n')
+			return
+		case 'limitOverflow':
+			switch (token) {
+				case 'delimiter':
+					captureError(() => parser.parse(','))
+					return
+				case 'quote':
+					if (escape === 'double' && cap === 'open' && state === 'quoted') {
+						captureError(() => parser.parse('""'))
+						return
+					}
+					if (escape === 'double' && cap === 'open' && state === 'discardingQuoted') {
+						captureError(() => parser.parse('"x'))
+						return
+					}
+					captureError(() => parser.parse('"'))
+					return
+				case 'backslash':
+					captureError(() => parser.parse('\\'))
+					return
+				case 'comment':
+					if (
+						(state === 'idle' || state === 'commentHead' || state === 'discardingCommentHead') &&
+						prefix === 'miss'
+					) {
+						captureError(() => parser.parse('x'))
+						return
+					}
+					captureError(() => parser.parse('#'))
+					return
+				case 'plain':
+				default:
+					captureError(() => parser.parse('x'))
+					return
+			}
+		case 'flush':
+			parser.flush()
+			return
+		case 'clear':
+			parser.clear()
+			return
+	}
+}
+
+/** Observes real {@link CSVParser} state transitions across every case in `tests/fixtures/matrices/stream.md`. */
+export function collectStreamCases(): readonly MatrixCase[] {
+	const cases: MatrixCase[] = []
+	for (const from of STREAM_STATES) {
+		const supportedEscapes: readonly EscapeStyle[] =
+			from === 'quotedEscape' || from === 'discardingQuotedEscape'
+				? ['backslash']
+				: from === 'quoteClose' || from === 'discardingQuoteClose'
+					? ['double']
+					: STREAM_ESCAPES
+		for (const event of STREAM_EVENTS) {
+			const tokens = event === 'limitOverflow' ? STREAM_TOKENS : ['plain']
+			for (const token of tokens) {
+				const prefixes =
+					(event === 'commentChar' || (event === 'limitOverflow' && token === 'comment')) &&
+					(from === 'idle' || from === 'commentHead' || from === 'discardingCommentHead')
+						? STREAM_PREFIXES
+						: ['match']
+				for (const prefix of prefixes) {
+					for (const escape of supportedEscapes) {
+						const caps =
+							(event === 'quoteChar' || (event === 'limitOverflow' && token === 'quote')) &&
+							escape === 'double' &&
+							(from === 'quoted' || from === 'discardingQuoted')
+								? STREAM_CAPS
+								: ['open']
+						for (const cap of caps) {
+							const parser = createStreamParserInState(from, escape, event, prefix, token)
+							if (parser.state !== from) {
+								throw new Error(
+									`Failed to enter stream state ${from} for ${event}/${prefix}/${escape}/${cap}/${token}; got ${parser.state}`,
+								)
+							}
+							applyStreamEvent(parser, from, event, prefix, escape, cap, token)
+							cases.push({
+								label: `${from}/${event}/${prefix}/${escape}/${cap}/${token}`,
+								subject: buildStreamSubject({ from, event, prefix, escape, cap, token }),
+								observed: { to: parser.state },
+							})
+						}
+					}
+				}
+			}
+		}
+	}
 	return cases
 }

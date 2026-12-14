@@ -53,9 +53,9 @@ export function assertAndNarrow<T>(guard: (value: unknown) => value is T, value:
 	return value
 }
 
-// ── Deterministic adversarial CSV builders ────────────────────────────────────
+// ── Deterministic boundary CSV builders ────────────────────────────────────
 // Pure string/data builders producing the classic CSV edge cases so parser
-// and renderer tests share one source of adversarial fixtures instead of
+// and renderer tests share one source of boundary fixtures instead of
 // hand-rolling them inline.
 
 /**
@@ -131,4 +131,91 @@ export function buildInferenceTraps(): string {
 		'3,14',
 	]
 	return ['value', ...traps].join('\n')
+}
+
+/** Splits `text` deterministically into non-empty chunks using an LCG seeded by `seed`. */
+export function sliceSeededText(text: string, seed: number): readonly string[] {
+	const chunks: string[] = []
+	let state = seed >>> 0
+	let offset = 0
+	for (let step = 0; step <= text.length && offset < text.length; step += 1) {
+		state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+		const width = 1 + (state % 19)
+		chunks.push(text.slice(offset, offset + width))
+		offset += width
+	}
+	return chunks
+}
+
+/** Builds an array proxy whose `length` getter returns `length`. */
+export function buildLengthProxy(length: number): ReadonlyArray<Record<string, unknown>> {
+	return new Proxy([{ a: 1 }], {
+		get(target, key, receiver) {
+			if (key === 'length') return length
+			return Reflect.get(target, key, receiver)
+		},
+	})
+}
+
+/** Builds an array proxy whose `length` getter throws an `Error`. */
+export function buildThrowingLengthProxy(): ReadonlyArray<Record<string, unknown>> {
+	return new Proxy([{ a: 1 }], {
+		get(target, key, receiver) {
+			if (key === 'length') throw new Error('length fault')
+			return Reflect.get(target, key, receiver)
+		},
+	})
+}
+
+/** Builds an array whose slot getter throws an `Error`. */
+export function buildThrowingRowArray(): ReadonlyArray<Record<string, unknown>> {
+	const rows: Array<Record<string, unknown>> = [{ a: 1 }]
+	Object.defineProperty(rows, 0, {
+		enumerable: true,
+		get() {
+			throw new Error('slot fault')
+		},
+	})
+	return rows
+}
+
+/** Projects comparable error fields for cross-chunk parser assertions. */
+export function shapeCSVError(error: {
+	readonly code: string
+	readonly line?: number
+	readonly column?: number
+	readonly offset?: number
+	readonly context?: Readonly<Record<string, unknown>>
+}) {
+	return {
+		code: error.code,
+		line: error.line,
+		column: error.column,
+		offset: error.offset,
+		context: error.context,
+	}
+}
+
+/** Builds a row record whose `id` property getter throws a `RangeError`. */
+export function buildThrowingCellRow(): Record<string, unknown> {
+	const row: Record<string, unknown> = {}
+	Object.defineProperty(row, 'id', {
+		enumerable: true,
+		get() {
+			throw new RangeError('cell fault')
+		},
+	})
+	return row
+}
+
+/** Builds a row `Proxy` whose `ownKeys` trap throws a `RangeError`. */
+export function buildThrowingKeysProxyRow(): Record<string, unknown> {
+	return new Proxy(
+		{ a: 1 },
+		{
+			ownKeys() {
+				throw new RangeError('keys fault')
+			},
+		},
+	)
 }

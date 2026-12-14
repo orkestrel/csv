@@ -40,7 +40,7 @@ import { inferColumnType } from './inferers.js'
  * @example
  * ```ts
  * import { createContract } from '@orkestrel/contract'
- * import { columnTypeShape } from '@src/core'
+ * import { columnTypeShape } from '@orkestrel/csv'
  *
  * const integer = createContract(columnTypeShape('integer'))
  * integer.is(5)   // true
@@ -80,7 +80,7 @@ export function columnTypeShape(type: ColumnType): ContractShape {
  * @example
  * ```ts
  * import { createContract } from '@orkestrel/contract'
- * import { csvTableShape } from '@src/core'
+ * import { csvTableShape } from '@orkestrel/csv'
  *
  * const table = createContract(csvTableShape)
  * table.is({ columns: ['a'], rows: [{ a: 1 }] }) // true
@@ -107,29 +107,30 @@ export const csvTableShape = objectShape({
  *
  * @example
  * ```ts
+ * import { columnTypeShape, deriveShapes } from '@orkestrel/csv'
+ *
  * deriveShapes({ columns: ['a'], rows: [{ a: 1 }, { a: 2 }] })
  * // { a: columnTypeShape('integer') }
  * ```
  */
 export function deriveShapes(table: CSVTable): Columns {
-	const columns: Record<string, ReturnType<typeof columnTypeShape>> = {}
-	for (const column of table.columns) {
-		const values = table.rows
-			.map((row) => row[column])
-			.filter((value) => value !== undefined && value !== '')
-		if (values.length === 0) {
-			columns[column] = columnTypeShape('text')
-		} else if (values.every((value): value is string => isString(value))) {
-			columns[column] = columnTypeShape(inferColumnType(values))
-		} else if (values.every((value) => isNumber(value))) {
-			columns[column] = columnTypeShape(
-				values.every((value) => Number.isSafeInteger(value)) ? 'integer' : 'real',
-			)
-		} else if (values.every((value) => isBoolean(value))) {
-			columns[column] = columnTypeShape('boolean')
-		} else {
-			columns[column] = columnTypeShape('json')
-		}
-	}
-	return columns
+	return Object.fromEntries(
+		table.columns.map((column): readonly [string, ReturnType<typeof columnTypeShape>] => {
+			const values = table.rows
+				.map((row) => row[column])
+				.filter((value) => value !== undefined && value !== '')
+			if (values.length === 0) return [column, columnTypeShape('text')]
+			if (values.every((value): value is string => isString(value)))
+				return [column, columnTypeShape(inferColumnType(values))]
+			if (values.every((value) => isNumber(value)))
+				return [
+					column,
+					columnTypeShape(
+						values.every((value) => Number.isSafeInteger(value)) ? 'integer' : 'real',
+					),
+				]
+			if (values.every((value) => isBoolean(value))) return [column, columnTypeShape('boolean')]
+			return [column, columnTypeShape('json')]
+		}),
+	)
 }

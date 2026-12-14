@@ -43,12 +43,14 @@ import { createRequire } from 'node:module'
 const copies = [await import(process.argv[2]), createRequire(import.meta.url)(process.argv[2]), await import(process.argv[3])]
 assert.equal(new Set(copies.map((entry) => entry.CSVError)).size, copies.length)
 for (const owner of copies) {
-	const error = new owner.CSVError('BAD_QUOTE', 'quoted field', { line: 1, column: 2, offset: 1 }, { field: 'name' })
+	const error = new owner.CSVError('quoted field', { code: 'BAD_QUOTE', location: { line: 1, column: 2, offset: 1 }, context: { field: 'name' } })
 	class Derived extends owner.CSVError {}
-	const subclass = new Derived('BAD_QUOTE', 'subclass')
+	const subclass = new Derived('subclass', { code: 'BAD_QUOTE' })
 	subclass.name = 'Derived'
 	const brand = Symbol.for('@orkestrel/csv.CSVError')
-	const plain = {}
+	const bare = Object.assign(new Error('bare'), { code: 'BAD_QUOTE' })
+	Object.defineProperty(bare, brand, { value: bare })
+	const plain = { code: 'BAD_QUOTE' }
 	Object.defineProperty(plain, brand, { value: plain })
 	assert.equal(Object.getOwnPropertyDescriptor(error, brand).enumerable, false)
 	assert.equal(Object.getOwnPropertyDescriptor(error, brand).writable, false)
@@ -57,6 +59,7 @@ for (const owner of copies) {
 		assert.equal(reader.isCSVError(subclass), true)
 		assert.equal(reader.isCSVError(Object.assign(new Error('look-alike'), { code: error.code })), false)
 		assert.equal(reader.isCSVError(new Proxy(error, {})), false)
+		assert.equal(reader.isCSVError(bare), false)
 		assert.equal(reader.isCSVError(plain), false)
 	}
 }

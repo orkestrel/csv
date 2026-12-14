@@ -4,6 +4,7 @@ import type {
 	HeaderResult,
 	ParseOptions,
 	Position,
+	RawField,
 	RawRecord,
 	RecordScan,
 	RecordsResult,
@@ -13,12 +14,17 @@ import type {
 	CSVRow,
 	RowResult,
 } from './types.js'
+import type { OptionFault } from '@orkestrel/contract'
 import {
+	CANONICAL_INTEGER_PATTERN,
 	DEFAULT_PARSE_OPTIONS,
 	DEFAULT_RENDER_OPTIONS,
+	BOOLEAN_FALSE,
+	BOOLEAN_TRUE,
 	MAX_ERRORS,
 	NUMERIC_PATTERN,
 	POSITIONAL_COLUMN_PREFIX,
+	REAL_PATTERN,
 	SANITIZE_ESCAPE,
 	SANITIZE_PREFIXES,
 	SUFFIX_SEPARATOR,
@@ -31,20 +37,21 @@ import {
 	isInteger,
 	isNumber,
 	isString,
+	optionFaultToError,
+	pickDefined,
 } from '@orkestrel/contract'
 import { BOM } from '@orkestrel/codec'
 import { CSVError } from './errors.js'
-import { inferColumnType } from './inferers.js'
-import { parseCSV } from './parsers.js'
 
 // Pure, total helper leaves the parser / renderer compose.
-// Every function here is a functional-core leaf: referentially transparent,
-// touching no external state, and (aside from resolveParseOptions and
-// resolveRenderOptions, which throw on a programmer error) never throwing.
+// Aside from option validation leaves (`assertValidSeparators`, `resolveParseOptions`,
+// `resolveRenderOptions`), `renderCSV` on invalid options, and `scanRecords` on
+// invalid options, functions here are referentially transparent leaves touching no
+// external state.
 //
-// Dependency direction: aside from `matchesCSV`, which calls `parseCSV` and
-// `inferColumnType` at runtime inside its body, every function here is a leaf
-// that `parsers.ts` composes without calling back.
+// Dependency direction: this file sits at the bottom of the module graph with
+// `validators.ts`, `constants.ts`, `errors.ts`, and `types.ts`, and never
+// imports `parsers.ts`, `inferers.ts`, or implementation classes.
 
 /**
  * Validates a delimiter / quote pair shared by both {@link resolveParseOptions}
@@ -53,25 +60,59 @@ import { parseCSV } from './parsers.js'
  *
  * @param delimiter - The candidate field delimiter
  * @param quote - The candidate quote character
- * @throws {CSVError} `INVALID_OPTION` when any rule above is violated
+ * @throws {CSVError} Thrown when any delimiter or quote constraint fails, with code `INVALID_OPTION`
  *
  * @example
  * ```ts
+ * import { assertValidSeparators } from '@orkestrel/csv'
+ *
  * assertValidSeparators(',', '"') // does not throw
  * ```
  */
 export function assertValidSeparators(delimiter: string, quote: string): void {
 	if (delimiter.length !== 1)
-		throw new CSVError('INVALID_OPTION', 'delimiter must be exactly one character')
+		throw new CSVError('delimiter must be exactly one character', { code: 'INVALID_OPTION' })
 	if (quote.length !== 1)
-		throw new CSVError('INVALID_OPTION', 'quote must be exactly one character')
+		throw new CSVError('quote must be exactly one character', { code: 'INVALID_OPTION' })
 	if (delimiter === quote)
-		throw new CSVError('INVALID_OPTION', 'delimiter and quote must not be the same character')
-	const forbidden: ReadonlySet<string> = new Set(['\r', '\n', BOM])
-	if (forbidden.has(delimiter))
-		throw new CSVError('INVALID_OPTION', 'delimiter must not be CR, LF, or a byte-order-mark')
-	if (forbidden.has(quote))
-		throw new CSVError('INVALID_OPTION', 'quote must not be CR, LF, or a byte-order-mark')
+		throw new CSVError('delimiter and quote must not be the same character', {
+			code: 'INVALID_OPTION',
+		})
+	if (matchesBreakChar(delimiter) || delimiter === BOM)
+		throw new CSVError('delimiter must not be CR, LF, or a byte-order-mark', {
+			code: 'INVALID_OPTION',
+		})
+	if (matchesBreakChar(quote) || quote === BOM)
+		throw new CSVError('quote must not be CR, LF, or a byte-order-mark', {
+			code: 'INVALID_OPTION',
+		})
+}
+
+/**
+ * Translates an `@orkestrel/contract` {@link OptionFault} into a coded {@link CSVError}.
+ *
+ * @param fault - Option validation fault from `resolveOptions`
+ * @param door - Identifying constructor or field-group prefix for the message
+ * @returns A coded `CSVError` with `INVALID_OPTION`, normalized context, and preserved cause
+ *
+ * @example
+ * ```ts
+ * import { defaultOption, isString, resolveOptions } from '@orkestrel/contract'
+ * import { refuseCSVOption } from '@orkestrel/csv'
+ *
+ * const safe = resolveOptions({}, { delimiter: defaultOption(isString, ',') }, {
+ * 	door: 'CSVParser',
+ * 	refuse: (fault) => refuseCSVOption(fault, 'CSVParser'),
+ * })
+ * safe.delimiter
+ * ```
+ */
+export function refuseCSVOption(fault: OptionFault, door: string): CSVError {
+	return new CSVError(optionFaultToError(fault, door).message, {
+		code: 'INVALID_OPTION',
+		context: pickDefined({ key: fault.key, reason: fault.reason, known: fault.known }),
+		...(fault.cause === undefined ? {} : { cause: fault.cause }),
+	})
 }
 
 /**
@@ -80,12 +121,14 @@ export function assertValidSeparators(delimiter: string, quote: string): void {
  *
  * @param options - The caller's partial {@link ParseOptions}
  * @returns The resolved options (`comment` stays optional — it has no default)
- * @throws {CSVError} `INVALID_OPTION` when `delimiter` / `quote` are invalid
- * (see {@link assertValidSeparators}), `comment` is an empty string, or
- * `limit` is negative or not a finite integer
+ * @throws {CSVError} Thrown when `delimiter` / `quote` fail validation (see
+ * {@link assertValidSeparators}), `comment` is an empty string or contains CR or
+ * LF, or `limit` is negative or not a finite integer (code `'INVALID_OPTION'`)
  *
  * @example
  * ```ts
+ * import { resolveParseOptions } from '@orkestrel/csv'
+ *
  * resolveParseOptions({ delimiter: ';' }).delimiter // ';'
  * ```
  */
@@ -93,9 +136,14 @@ export function resolveParseOptions(options?: ParseOptions): ResolvedParseOption
 	const resolved = { ...DEFAULT_PARSE_OPTIONS, ...options }
 	assertValidSeparators(resolved.delimiter, resolved.quote)
 	if (resolved.comment === '')
-		throw new CSVError('INVALID_OPTION', 'comment must not be an empty string')
+		throw new CSVError('comment must not be an empty string', { code: 'INVALID_OPTION' })
+	if (
+		resolved.comment !== undefined &&
+		(resolved.comment.includes('\r') || resolved.comment.includes('\n'))
+	)
+		throw new CSVError('comment must not contain CR or LF', { code: 'INVALID_OPTION' })
 	if (!isInteger(resolved.limit) || resolved.limit < 0)
-		throw new CSVError('INVALID_OPTION', 'limit must be a non-negative integer')
+		throw new CSVError('limit must be a non-negative integer', { code: 'INVALID_OPTION' })
 	return resolved
 }
 
@@ -105,12 +153,14 @@ export function resolveParseOptions(options?: ParseOptions): ResolvedParseOption
  *
  * @param options - The caller's partial {@link RenderOptions}
  * @returns The resolved options (`columns` stays optional — it has no default)
- * @throws {CSVError} `INVALID_OPTION` when `delimiter` / `quote` are invalid
- * (see {@link assertValidSeparators}), or `newline` is anything other than
- * `'\n'` or `'\r\n'`
+ * @throws {CSVError} Thrown when `delimiter` / `quote` fail validation (see
+ * {@link assertValidSeparators}) or `newline` is anything other than `'\n'`
+ * or `'\r\n'` (code `'INVALID_OPTION'`)
  *
  * @example
  * ```ts
+ * import { resolveRenderOptions } from '@orkestrel/csv'
+ *
  * resolveRenderOptions({ newline: '\n' }).newline // '\n'
  * ```
  */
@@ -118,7 +168,7 @@ export function resolveRenderOptions(options?: RenderOptions): ResolvedRenderOpt
 	const resolved = { ...DEFAULT_RENDER_OPTIONS, ...options }
 	assertValidSeparators(resolved.delimiter, resolved.quote)
 	if (resolved.newline !== '\n' && resolved.newline !== '\r\n')
-		throw new CSVError('INVALID_OPTION', "newline must be '\\n' or '\\r\\n'")
+		throw new CSVError("newline must be '\\n' or '\\r\\n'", { code: 'INVALID_OPTION' })
 	return resolved
 }
 
@@ -133,6 +183,8 @@ export function resolveRenderOptions(options?: RenderOptions): ResolvedRenderOpt
  *
  * @example
  * ```ts
+ * import { uniqueName } from '@orkestrel/csv'
+ *
  * uniqueName('a', new Set(['a']))         // 'a_2'
  * uniqueName('a', new Set(['a', 'a_2']))  // 'a_3'
  * ```
@@ -155,6 +207,8 @@ export function uniqueName(name: string, taken: ReadonlySet<string>): string {
  *
  * @example
  * ```ts
+ * import { uniqueColumns } from '@orkestrel/csv'
+ *
  * uniqueColumns(['a', 'a', ''])  // ['a', 'a_2', 'column3']
  * uniqueColumns(['a', 'a', 'a_2']) // ['a', 'a_2', 'a_2_2']
  * ```
@@ -178,6 +232,8 @@ export function uniqueColumns(names: readonly string[]): readonly string[] {
  *
  * @example
  * ```ts
+ * import { sanitizeField } from '@orkestrel/csv'
+ *
  * sanitizeField('=SUM(A1)')       // "'=SUM(A1)"
  * sanitizeField('+3.14')          // '+3.14' (a plain number, untouched)
  * sanitizeField('+1 (555) 0123')  // "'+1 (555) 0123"
@@ -185,7 +241,7 @@ export function uniqueColumns(names: readonly string[]): readonly string[] {
  */
 export function sanitizeField(field: string): string {
 	const first = field.charAt(0)
-	if (first === '' || !SANITIZE_PREFIXES.has(first)) return field
+	if (first === '' || !SANITIZE_PREFIXES.includes(first)) return field
 	if ((first === '+' || first === '-') && NUMERIC_PATTERN.test(field)) return field
 	return `${SANITIZE_ESCAPE}${field}`
 }
@@ -202,6 +258,8 @@ export function sanitizeField(field: string): string {
  *
  * @example
  * ```ts
+ * import { serializeCell } from '@orkestrel/csv'
+ *
  * serializeCell(null, '')        // ''
  * serializeCell(42, '')          // '42'
  * serializeCell({ a: 1 }, '')    // '{"a":1}'
@@ -224,15 +282,32 @@ export function serializeCell(value: unknown, blank: string): string {
  *
  * @example
  * ```ts
+ * import { deriveColumns } from '@orkestrel/csv'
+ *
  * deriveColumns([{ a: 1, b: 2 }, { b: 3, c: 4 }]) // ['a', 'b', 'c']
  * ```
  */
 export function deriveColumns(rows: readonly CSVRow[]): readonly string[] {
-	const seen = new Set<string>()
-	for (const row of rows) {
-		for (const key of Object.keys(row)) seen.add(key)
-	}
-	return [...seen]
+	return [...new Set(rows.flatMap((row) => Object.keys(row)))]
+}
+
+/**
+ * Builds a null-prototype header {@link CSVRow} mapping every column name to itself.
+ *
+ * @param columns - Column names in output order
+ * @returns A null-prototype row ready for {@link renderRecord}
+ *
+ * @example
+ * ```ts
+ * import { buildHeaderCSVRow } from '@orkestrel/csv'
+ *
+ * buildHeaderCSVRow(['a', 'b']) // { a: 'a', b: 'b' } (null prototype)
+ * ```
+ */
+export function buildHeaderCSVRow(columns: readonly string[]): CSVRow {
+	const row: CSVRow = Object.create(null)
+	for (const column of columns) row[column] = column
+	return row
 }
 
 /**
@@ -246,22 +321,25 @@ export function deriveColumns(rows: readonly CSVRow[]): readonly string[] {
  *
  * @example
  * ```ts
+ * import { needsQuote, resolveRenderOptions } from '@orkestrel/csv'
+ *
  * needsQuote('a,b', resolveRenderOptions()) // true
  * needsQuote('plain', resolveRenderOptions()) // false
  * ```
  */
 export function needsQuote(field: string, options: ResolvedRenderOptions): boolean {
-	return (
-		field.includes(options.delimiter) ||
-		field.includes(options.quote) ||
-		field.includes('\r') ||
-		field.includes('\n')
-	)
+	const delimiterCode = options.delimiter.charCodeAt(0)
+	const quoteCode = options.quote.charCodeAt(0)
+	for (let index = 0; index < field.length; index += 1) {
+		const code = field.charCodeAt(index)
+		if (code === quoteCode || matchesCSVFieldEndCode(code, delimiterCode)) return true
+	}
+	return false
 }
 
 /**
  * Wraps `field` in quotes, escaping per `options.escape` — the shared
- * quote-and-escape step every quoting policy applies once it decides `field`
+ * quote-and-escape step every quoting policy applies after deciding `field`
  * needs quoting; it IS the `'always'` {@link QuoteStyle} as well (every field
  * quoted unconditionally).
  *
@@ -273,15 +351,24 @@ export function needsQuote(field: string, options: ResolvedRenderOptions): boole
  *
  * @example
  * ```ts
+ * import { resolveRenderOptions, wrapQuoted } from '@orkestrel/csv'
+ *
  * wrapQuoted('a"b', resolveRenderOptions()) // '"a""b"'
  * ```
  */
 export function wrapQuoted(field: string, options: ResolvedRenderOptions): string {
-	const escaped =
-		options.escape === 'double'
-			? field.split(options.quote).join(options.quote + options.quote)
-			: field.split('\\').join('\\\\').split(options.quote).join(`\\${options.quote}`)
-	return `${options.quote}${escaped}${options.quote}`
+	const quote = options.quote
+	if (options.escape === 'double') {
+		const escaped = field.includes(quote)
+			? field.replaceAll(quote, () => `${quote}${quote}`)
+			: field
+		return `${quote}${escaped}${quote}`
+	}
+	const withBackslashes = field.includes('\\') ? field.replaceAll('\\', '\\\\') : field
+	const escaped = withBackslashes.includes(quote)
+		? withBackslashes.replaceAll(quote, () => `\\${quote}`)
+		: withBackslashes
+	return `${quote}${escaped}${quote}`
 }
 
 /**
@@ -294,6 +381,8 @@ export function wrapQuoted(field: string, options: ResolvedRenderOptions): strin
  *
  * @example
  * ```ts
+ * import { quoteMinimal, resolveRenderOptions } from '@orkestrel/csv'
+ *
  * quoteMinimal('a,b', resolveRenderOptions())  // '"a,b"'
  * quoteMinimal('plain', resolveRenderOptions()) // 'plain'
  * ```
@@ -313,6 +402,8 @@ export function quoteMinimal(field: string, options: ResolvedRenderOptions): str
  *
  * @example
  * ```ts
+ * import { quoteNonnumeric, resolveRenderOptions } from '@orkestrel/csv'
+ *
  * quoteNonnumeric('42', resolveRenderOptions())   // '42'
  * quoteNonnumeric('text', resolveRenderOptions()) // '"text"'
  * ```
@@ -335,6 +426,8 @@ export function quoteNonnumeric(field: string, options: ResolvedRenderOptions): 
  *
  * @example
  * ```ts
+ * import { quoteMinimal, renderRecord, resolveRenderOptions } from '@orkestrel/csv'
+ *
  * renderRecord({ a: 1, b: 2 }, ['a', 'b'], resolveRenderOptions(), quoteMinimal) // '1,2'
  * ```
  */
@@ -362,6 +455,8 @@ export function renderRecord(
  *
  * @example
  * ```ts
+ * import { quoteStyleToPolicy } from '@orkestrel/csv'
+ *
  * quoteStyleToPolicy('always') // wrapQuoted
  * ```
  */
@@ -379,21 +474,6 @@ export function quoteStyleToPolicy(
 }
 
 /**
- * Narrows a `CSVTable | readonly CSVRow[]` union to its row-list member.
- *
- * @remarks
- * A native array test alone does not narrow a `readonly CSVRow[]` union member (a
- * TypeScript limitation with readonly arrays) — an explicit type predicate
- * narrows reliably in both branches.
- *
- * @param source - A {@link CSVTable}, or a plain readonly row list
- * @returns True if `source` is a plain row list; false otherwise
- */
-export function isRowList(source: CSVTable | readonly CSVRow[]): source is readonly CSVRow[] {
-	return isArray(source)
-}
-
-/**
  * Renders a {@link CSVTable} (or a plain row list) to CSV text.
  *
  * @remarks
@@ -406,39 +486,36 @@ export function isRowList(source: CSVTable | readonly CSVRow[]): source is reado
  * @param input - A {@link CSVTable}, or a plain readonly row list
  * @param options - Render options (see {@link resolveRenderOptions})
  * @returns The rendered CSV text
- * @throws {CSVError} `INVALID_OPTION` - see {@link resolveRenderOptions}
+ * @throws {CSVError} Thrown when render options fail validation, with code `INVALID_OPTION`
  *
  * @example
  * ```ts
+ * import { renderCSV } from '@orkestrel/csv'
+ *
  * renderCSV({ columns: ['a', 'b'], rows: [{ a: 1, b: 2 }] })
  * // 'a,b\r\n1,2'
  * ```
  */
 export function renderCSV(input: CSVTable | readonly CSVRow[], options?: RenderOptions): string {
 	const resolved = resolveRenderOptions(options)
-	const rows: readonly CSVRow[] = isRowList(input) ? input : input.rows
-	const columns = resolved.columns ?? (isRowList(input) ? deriveColumns(input) : input.columns)
+	const rows: readonly CSVRow[] = isArray(input) ? input : input.rows
+	const columns = resolved.columns ?? (isArray(input) ? deriveColumns(input) : input.columns)
 	const quote = quoteStyleToPolicy(resolved.quotes)
-
-	const lines: string[] = []
-	if (resolved.header) {
-		const headerRow: CSVRow = Object.create(null)
-		for (const column of columns) headerRow[column] = column
-		lines.push(renderRecord(headerRow, columns, resolved, quote))
-	}
-	for (const row of rows) lines.push(renderRecord(row, columns, resolved, quote))
-	const body = lines.join(resolved.newline)
+	const headerLines = resolved.header
+		? [renderRecord(buildHeaderCSVRow(columns), columns, resolved, quote)]
+		: []
+	const rowLines = rows.map((row) => renderRecord(row, columns, resolved, quote))
+	const body = [...headerLines, ...rowLines].join(resolved.newline)
 	return resolved.bom ? `${BOM}${body}` : body
 }
 
 // ---------------------------------------------------------------------------
 // Tokenizer and table-builder leaves.
 //
-// Every scanner below threads a `Position` through the source text; every
-// builder below turns scanned records into columns and rows. They are pure
-// leaves of the parse spine rather than coercers, so they live here rather
-// than in `parsers.ts`, whose exported functions all carry the `parse`
-// prefix. `parsers.ts` imports them; this file never imports back.
+// Each scanner threads a `Position` through the source text; each builder
+// turns scanned records into columns and rows. They are pure leaves of the
+// parse spine rather than coercers, so they live here rather than in
+// `parsers.ts`, whose exported functions all carry the `parse` prefix.
 // ---------------------------------------------------------------------------
 
 /**
@@ -450,6 +527,8 @@ export function renderCSV(input: CSVTable | readonly CSVRow[], options?: RenderO
  *
  * @example
  * ```ts
+ * import { advancePosition } from '@orkestrel/csv'
+ *
  * advancePosition({ offset: 0, line: 1, column: 1 }) // { offset: 1, line: 1, column: 2 }
  * ```
  */
@@ -458,12 +537,121 @@ export function advancePosition(position: Position, count = 1): Position {
 }
 
 /**
+ * Checks whether a UTF-16 code unit represents CR (`13`) or LF (`10`).
+ *
+ * @param code - UTF-16 code unit from `charCodeAt`
+ * @returns True if `code` is CR or LF; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { matchesCSVBreakCode } from '@orkestrel/csv'
+ *
+ * matchesCSVBreakCode(10) // true
+ * matchesCSVBreakCode(44) // false
+ * ```
+ */
+export function matchesCSVBreakCode(code: number): boolean {
+	return code === 13 || code === 10
+}
+
+/**
+ * Checks whether a UTF-16 code unit terminates a CSV field (delimiter, CR, or LF).
+ *
+ * @param code - UTF-16 code unit from `charCodeAt`
+ * @param delimiterCode - Expected UTF-16 code unit for the delimiter
+ * @returns True if `code` ends the field; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { matchesCSVFieldEndCode } from '@orkestrel/csv'
+ *
+ * matchesCSVFieldEndCode(44, 44) // true
+ * matchesCSVFieldEndCode(65, 44) // false
+ * ```
+ */
+export function matchesCSVFieldEndCode(code: number, delimiterCode: number): boolean {
+	return code === delimiterCode || matchesCSVBreakCode(code)
+}
+
+/**
+ * Checks whether `text` holds only ASCII spaces or horizontal tabs over `[start, end)`.
+ *
+ * @param text - Source string to inspect
+ * @param start - Inclusive start offset
+ * @param end - Exclusive end offset
+ * @returns True if every character in `[start, end)` is space (`0x20`) or tab (`0x09`); false otherwise
+ *
+ * @example
+ * ```ts
+ * import { matchesCSVSpaces } from '@orkestrel/csv'
+ *
+ * matchesCSVSpaces('  \t', 0, 3) // true
+ * matchesCSVSpaces(' a ', 0, 3) // false
+ * ```
+ */
+export function matchesCSVSpaces(text: string, start: number, end: number): boolean {
+	for (let index = start; index < end; index += 1) {
+		const code = text.charCodeAt(index)
+		if (code !== 32 && code !== 9) return false
+	}
+	return true
+}
+
+/**
+ * Strips leading and trailing ASCII spaces (`0x20`) and tabs (`0x09`) from `value`.
+ *
+ * @param value - Unquoted CSV field text
+ * @returns `value` trimmed of leading and trailing spaces and tabs only
+ *
+ * @example
+ * ```ts
+ * import { trimCSVSpaces } from '@orkestrel/csv'
+ *
+ * trimCSVSpaces(' \tAda\t ') // 'Ada'
+ * ```
+ */
+export function trimCSVSpaces(value: string): string {
+	if (value.length === 0) return value
+	const first = value.charCodeAt(0)
+	const last = value.charCodeAt(value.length - 1)
+	if (first !== 32 && first !== 9 && last !== 32 && last !== 9) return value
+	return value.replace(/^[ \t]+/, '').replace(/[ \t]+$/, '')
+}
+
+/**
+ * Reports whether a raw field list represents an empty unquoted blank record.
+ *
+ * @param fields - Raw fields scanned from one record
+ * @returns True if the record contains a single unquoted empty field; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { matchesBlankCSVRecord } from '@orkestrel/csv'
+ *
+ * matchesBlankCSVRecord([{ value: '', quoted: false }]) // true
+ * matchesBlankCSVRecord([{ value: '', quoted: true }])  // false
+ * ```
+ */
+export function matchesBlankCSVRecord(fields: readonly RawField[]): boolean {
+	const first = fields[0]
+	return fields.length === 1 && first !== undefined && !first.quoted && first.value === ''
+}
+
+/**
  * Checks whether `char` starts a record separator (CR or LF).
  *
  * @param char - A single character
  * @returns True if `char` is `'\r'` or `'\n'`; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { matchesBreakChar } from '@orkestrel/csv'
+ *
+ * matchesBreakChar('\n') // true
+ * matchesBreakChar(',')  // false
+ * ```
  */
-export function isBreakChar(char: string): boolean {
+export function matchesBreakChar(char: string): boolean {
 	return char === '\r' || char === '\n'
 }
 
@@ -478,6 +666,8 @@ export function isBreakChar(char: string): boolean {
  *
  * @example
  * ```ts
+ * import { scanBreak } from '@orkestrel/csv'
+ *
  * scanBreak('a\r\nb', { offset: 1, line: 1, column: 2 }) // { offset: 3, line: 2, column: 1 }
  * ```
  */
@@ -504,6 +694,8 @@ export function scanBreak(source: string, position: Position): Position | undefi
  *
  * @example
  * ```ts
+ * import { resolveParseOptions, scanCommentLine } from '@orkestrel/csv'
+ *
  * scanCommentLine('#hi\na', { offset: 0, line: 1, column: 1 }, resolveParseOptions({ comment: '#' }))
  * // { offset: 4, line: 2, column: 1 }
  * ```
@@ -515,11 +707,16 @@ export function scanCommentLine(
 ): Position | undefined {
 	if (options.comment === undefined) return undefined
 	if (!source.startsWith(options.comment, position.offset)) return undefined
-	const distance = source.slice(position.offset).search(/[\r\n]/u)
-	const cursor = advancePosition(
-		position,
-		distance < 0 ? source.length - position.offset : distance,
-	)
+	let breakAt = source.length
+	for (
+		let index = position.offset;
+		index < source.length && breakAt === source.length;
+		index += 1
+	) {
+		const code = source.charCodeAt(index)
+		if (matchesCSVBreakCode(code)) breakAt = index
+	}
+	const cursor = advancePosition(position, breakAt - position.offset)
 	return scanBreak(source, cursor) ?? cursor
 }
 
@@ -539,6 +736,8 @@ export function scanCommentLine(
  *
  * @example
  * ```ts
+ * import { resolveParseOptions, scanUnquoted } from '@orkestrel/csv'
+ *
  * scanUnquoted('ab,c', { offset: 0, line: 1, column: 1 }, resolveParseOptions())
  * // { field: { value: 'ab', quoted: false }, next: {...}, errors: [] }
  * ```
@@ -548,23 +747,40 @@ export function scanUnquoted(
 	position: Position,
 	options: ResolvedParseOptions,
 ): FieldScan {
-	const steps: FieldScan[] = []
-	while (true) {
-		const cursor = steps.at(-1)?.next ?? position
-		if (!(cursor.offset < source.length)) break
-		const char = source.charAt(cursor.offset)
-		if (char === options.delimiter || isBreakChar(char)) break
-		const errors =
-			char === options.quote
-				? [new CSVError('BAD_QUOTE', 'quote character inside an unquoted field', cursor)]
-				: []
-		steps.push({ field: { value: char, quoted: false }, next: advancePosition(cursor), errors })
+	const start = position.offset
+	const delimiterCode = options.delimiter.charCodeAt(0)
+	const quoteCode = options.quote.charCodeAt(0)
+	const errors: CSVError[] = []
+	let end = start
+	let stopped = false
+	for (let index = start; index < source.length && !stopped; index += 1) {
+		const code = source.charCodeAt(index)
+		if (matchesCSVFieldEndCode(code, delimiterCode)) {
+			stopped = true
+			continue
+		}
+		if (code === quoteCode) {
+			errors.push(
+				new CSVError('quote character inside an unquoted field', {
+					code: 'BAD_QUOTE',
+					location: {
+						offset: index,
+						line: position.line,
+						column: position.column + (index - start),
+					},
+				}),
+			)
+		}
+		end = index + 1
 	}
-	const value = steps.map((step) => step.field.value).join('')
-	const errors = steps.flatMap((step) => step.errors)
-	const cursor = steps.at(-1)?.next ?? position
-	const trimmed = options.trim ? value.replace(/^[ \t]+/, '').replace(/[ \t]+$/, '') : value
-	return { field: { value: trimmed, quoted: false }, next: cursor, errors }
+	const raw = source.slice(start, end)
+	const value = options.trim ? trimCSVSpaces(raw) : raw
+	const next: Position = {
+		offset: end,
+		line: position.line,
+		column: position.column + (end - start),
+	}
+	return { field: { value, quoted: false }, next, errors }
 }
 
 /**
@@ -588,6 +804,8 @@ export function scanUnquoted(
  *
  * @example
  * ```ts
+ * import { resolveParseOptions, scanQuoted } from '@orkestrel/csv'
+ *
  * scanQuoted('"ab"', { offset: 0, line: 1, column: 1 }, resolveParseOptions())
  * // { field: { value: 'ab', quoted: true }, next: {...}, errors: [] }
  * ```
@@ -598,68 +816,95 @@ export function scanQuoted(
 	options: ResolvedParseOptions,
 ): FieldScan {
 	const open = position
-	const steps: Array<{ readonly value: string; readonly next: Position }> = []
-	while (true) {
-		const cursor = steps.at(-1)?.next ?? advancePosition(position)
-		if (cursor.offset >= source.length) {
-			const error = new CSVError('UNTERMINATED_QUOTE', 'quoted field never closed', open)
-			const value = steps.map((step) => step.value).join('')
-			return { field: { value, quoted: true }, next: cursor, errors: [error] }
-		}
-		const char = source.charAt(cursor.offset)
-
-		if (options.escape === 'backslash' && char === '\\') {
-			const after = source.charAt(cursor.offset + 1)
-			if (after === options.quote || after === '\\') {
-				steps.push({ value: after, next: advancePosition(cursor, 2) })
-				continue
-			}
-			steps.push({ value: char, next: advancePosition(cursor) })
-			continue
-		}
-
-		if (char === options.quote) {
-			if (options.escape === 'double' && source.charAt(cursor.offset + 1) === options.quote) {
-				steps.push({ value: options.quote, next: advancePosition(cursor, 2) })
-				continue
-			}
-			const next = advancePosition(cursor)
-			const value = steps.map((step) => step.value).join('')
-			if (next.offset >= source.length) return { field: { value, quoted: true }, next, errors: [] }
-			const after = source.charAt(next.offset)
-			if (after === options.delimiter || isBreakChar(after))
-				return { field: { value, quoted: true }, next, errors: [] }
-			const error = new CSVError('BAD_QUOTE', 'unexpected character after a closing quote', next)
-			const remainder = source.slice(next.offset)
-			const boundary = Iterator.from(remainder.matchAll(/[\s\S]/g)).find(
-				(match) => match[0] === options.delimiter || isBreakChar(match[0]),
-			)
-			const tail = remainder.slice(0, boundary?.index)
-			return {
-				field: { value: value + tail, quoted: true },
-				next: advancePosition(next, tail.length),
-				errors: [error],
-			}
-		}
-
-		if (isBreakChar(char)) {
-			// Not scanBreak: a quoted field keeps the literal break characters in
-			// its value, and scanBreak only advances the cursor without yielding them.
-			if (char === '\r' && source.charAt(cursor.offset + 1) === '\n') {
-				steps.push({
-					value: '\r\n',
-					next: { offset: cursor.offset + 2, line: cursor.line + 1, column: 1 },
-				})
-			} else {
-				steps.push({
-					value: char,
-					next: { offset: cursor.offset + 1, line: cursor.line + 1, column: 1 },
-				})
+	const start = open.offset + 1
+	const length = source.length
+	const quoteCode = options.quote.charCodeAt(0)
+	const backslashEscape = options.escape === 'backslash'
+	const parts: string[] = []
+	let segmentStart = start
+	let skipUntil = start
+	let line = open.line
+	let lineStart = open.offset - (open.column - 1)
+	let closedAt = -1
+	for (let index = start; index < length && closedAt < 0; index += 1) {
+		if (index < skipUntil) continue
+		const code = source.charCodeAt(index)
+		if (backslashEscape && code === 92) {
+			if (index + 1 < length) {
+				const nextCode = source.charCodeAt(index + 1)
+				if (nextCode === quoteCode || nextCode === 92) {
+					if (index > segmentStart) parts.push(source.slice(segmentStart, index))
+					segmentStart = index + 1
+					skipUntil = index + 2
+				}
 			}
 			continue
 		}
-
-		steps.push({ value: char, next: advancePosition(cursor) })
+		if (code === quoteCode) {
+			if (!backslashEscape && index + 1 < length && source.charCodeAt(index + 1) === quoteCode) {
+				if (index > segmentStart) parts.push(source.slice(segmentStart, index))
+				segmentStart = index + 1
+				skipUntil = index + 2
+				continue
+			}
+			closedAt = index
+			continue
+		}
+		if (code === 13) {
+			line += 1
+			const step = index + 1 < length && source.charCodeAt(index + 1) === 10 ? 2 : 1
+			lineStart = index + step
+			skipUntil = lineStart
+			continue
+		}
+		if (code === 10) {
+			line += 1
+			lineStart = index + 1
+		}
+	}
+	if (closedAt < 0) {
+		const tail = source.slice(segmentStart)
+		const value = parts.length === 0 ? tail : `${parts.join('')}${tail}`
+		return {
+			field: { value, quoted: true },
+			next: { offset: length, line, column: length - lineStart + 1 },
+			errors: [
+				new CSVError('quoted field never closed', { code: 'UNTERMINATED_QUOTE', location: open }),
+			],
+		}
+	}
+	const lastSegment = source.slice(segmentStart, closedAt)
+	const value = parts.length === 0 ? lastSegment : `${parts.join('')}${lastSegment}`
+	const afterCloseOffset = closedAt + 1
+	const next: Position = {
+		offset: afterCloseOffset,
+		line,
+		column: afterCloseOffset - lineStart + 1,
+	}
+	if (afterCloseOffset >= length) return { field: { value, quoted: true }, next, errors: [] }
+	const afterCode = source.charCodeAt(afterCloseOffset)
+	if (matchesCSVFieldEndCode(afterCode, options.delimiter.charCodeAt(0))) {
+		return { field: { value, quoted: true }, next, errors: [] }
+	}
+	const error = new CSVError('unexpected character after a closing quote', {
+		code: 'BAD_QUOTE',
+		location: next,
+	})
+	const delimiterCode = options.delimiter.charCodeAt(0)
+	let tailEnd = afterCloseOffset
+	let tailStopped = false
+	for (let index = afterCloseOffset; index < length && !tailStopped; index += 1) {
+		const code = source.charCodeAt(index)
+		if (matchesCSVFieldEndCode(code, delimiterCode)) {
+			tailStopped = true
+		} else {
+			tailEnd = index + 1
+		}
+	}
+	return {
+		field: { value: `${value}${source.slice(afterCloseOffset, tailEnd)}`, quoted: true },
+		next: { offset: tailEnd, line, column: tailEnd - lineStart + 1 },
+		errors: [error],
 	}
 }
 
@@ -671,6 +916,14 @@ export function scanQuoted(
  * @param position - The position to start scanning at
  * @param options - The resolved parse options
  * @returns The scanned field, the position immediately after it, and any errors found
+ *
+ * @example
+ * ```ts
+ * import { resolveParseOptions, scanField } from '@orkestrel/csv'
+ *
+ * scanField('"a",b', { offset: 0, line: 1, column: 1 }, resolveParseOptions()).field
+ * // { value: 'a', quoted: true }
+ * ```
  */
 export function scanField(
 	source: string,
@@ -695,7 +948,10 @@ export function scanField(
  *
  * @example
  * ```ts
- * scanRecord('a,b\nc', { offset: 0, line: 1, column: 1 }, resolveParseOptions())
+ * import { resolveParseOptions, scanRecord } from '@orkestrel/csv'
+ *
+ * scanRecord('a,b\nc', { offset: 0, line: 1, column: 1 }, resolveParseOptions()).record.fields
+ * // [{ value: 'a', quoted: false }, { value: 'b', quoted: false }]
  * ```
  */
 export function scanRecord(
@@ -703,20 +959,33 @@ export function scanRecord(
 	position: Position,
 	options: ResolvedParseOptions,
 ): RecordScan {
-	const scans: FieldScan[] = []
-	while (true) {
-		const cursor = scans.length === 0 ? position : advancePosition(scans.at(-1)?.next ?? position)
-		const scan = scanField(source, cursor, options)
-		scans.push(scan)
-		if (scan.next.offset < source.length && source.charAt(scan.next.offset) === options.delimiter)
-			continue
-		const next =
-			scan.next.offset >= source.length ? scan.next : (scanBreak(source, scan.next) ?? scan.next)
+	if (position.offset >= source.length) {
+		const scan = scanField(source, position, options)
 		return {
-			record: { fields: scans.map((field) => field.field), start: position },
-			next,
-			errors: scans.flatMap((field) => field.errors),
+			record: { fields: [scan.field], start: position },
+			next: scan.next,
+			errors: scan.errors,
 		}
+	}
+	const delimiterCode = options.delimiter.charCodeAt(0)
+	const scans: FieldScan[] = []
+	for (
+		let scan: FieldScan | undefined = scanField(source, position, options);
+		scan !== undefined;
+		scan =
+			scan.next.offset < source.length && source.charCodeAt(scan.next.offset) === delimiterCode
+				? scanField(source, advancePosition(scan.next), options)
+				: undefined
+	) {
+		scans.push(scan)
+	}
+	const lastNext = scans.reduce<Position | undefined>((_, scan) => scan.next, undefined) ?? position
+	const nextPosition =
+		lastNext.offset >= source.length ? lastNext : (scanBreak(source, lastNext) ?? lastNext)
+	return {
+		record: { fields: scans.map((scan) => scan.field), start: position },
+		next: nextPosition,
+		errors: scans.flatMap((scan) => scan.errors),
 	}
 }
 
@@ -729,7 +998,7 @@ export function scanRecord(
  * reported {@link Position} is relative to the text AFTER that removal. A
  * record separator at end-of-input does not produce a trailing empty
  * record, so a trailing-newline input and a no-trailing-newline input yield
- * identical records. Once {@link MAX_ERRORS} errors have been collected,
+ * identical records. After {@link MAX_ERRORS} errors have been collected,
  * further malformations are silently no longer recorded — each leaf still
  * CONSTRUCTS its `CSVError` (the cap bounds the collected list, not leaf
  * allocation).
@@ -739,71 +1008,54 @@ export function scanRecord(
  * `ragged`, `infer`, and `strict` are ignored here — they apply only in
  * {@link parseCSV}
  * @returns The raw records plus any errors collected while splitting
- * @throws {CSVError} `INVALID_OPTION` - see {@link resolveParseOptions}
+ * @throws {CSVError} Thrown when parse options fail validation, with code `INVALID_OPTION`
  *
  * @example
  * ```ts
+ * import { scanRecords } from '@orkestrel/csv'
+ *
  * scanRecords('a,b\n1,2').records[0].fields // [{value:'a',quoted:false},{value:'b',quoted:false}]
  * ```
  */
 export function scanRecords(input: string, options?: ParseOptions): RecordsResult {
 	const resolved = resolveParseOptions(options)
 	const text = input.startsWith(BOM) ? input.slice(BOM.length) : input
-	const steps: Array<
-		RecordsResult & { readonly next: Position; readonly count: number; readonly faults: number }
-	> = []
-	while (true) {
-		const previous = steps.at(-1)
-		const position = previous?.next ?? { offset: 0, line: 1, column: 1 }
-		if (position.offset >= text.length) break
+	const commentFirstCode =
+		resolved.comment !== undefined && resolved.comment.length > 0
+			? resolved.comment.charCodeAt(0)
+			: -1
+	const records: RawRecord[] = []
+	const errors: CSVError[] = []
+	let position: Position = { offset: 0, line: 1, column: 1 }
+	let stopped = false
+	for (let index = 0; index < text.length && !stopped; index += 1) {
+		if (index < position.offset) continue
 		const recordStart = position
-
-		const afterComment = scanCommentLine(text, position, resolved)
+		const afterComment =
+			commentFirstCode >= 0 && text.charCodeAt(index) === commentFirstCode
+				? scanCommentLine(text, position, resolved)
+				: undefined
 		if (afterComment !== undefined) {
-			steps.push({
-				next: afterComment,
-				records: [],
-				errors: [],
-				count: previous?.count ?? 0,
-				faults: previous?.faults ?? 0,
-			})
+			position = afterComment
 			continue
 		}
-
 		const scan = scanRecord(text, position, resolved)
-		const errors = scan.errors.slice(0, MAX_ERRORS - (previous?.faults ?? 0))
-
-		const first = scan.record.fields[0]
-		const isBlank =
-			scan.record.fields.length === 1 && first !== undefined && !first.quoted && first.value === ''
-		const omitted = isBlank && !resolved.blanks
-
-		if (!omitted && resolved.limit > 0 && (previous?.count ?? 0) >= resolved.limit) {
-			if ((previous?.faults ?? 0) + errors.length < MAX_ERRORS)
-				errors.push(new CSVError('LIMIT_EXCEEDED', 'record limit exceeded', recordStart))
-			steps.push({
-				next: scan.next,
-				records: [],
-				errors,
-				count: previous?.count ?? 0,
-				faults: (previous?.faults ?? 0) + errors.length,
-			})
-			break
+		for (const error of scan.errors) {
+			if (errors.length < MAX_ERRORS) errors.push(error)
 		}
-
-		steps.push({
-			next: scan.next,
-			records: omitted ? [] : [scan.record],
-			errors,
-			count: (previous?.count ?? 0) + (omitted ? 0 : 1),
-			faults: (previous?.faults ?? 0) + errors.length,
-		})
+		const omitted = matchesBlankCSVRecord(scan.record.fields) && !resolved.blanks
+		if (!omitted && resolved.limit > 0 && records.length >= resolved.limit) {
+			if (errors.length < MAX_ERRORS)
+				errors.push(
+					new CSVError('record limit exceeded', { code: 'LIMIT_EXCEEDED', location: recordStart }),
+				)
+			stopped = true
+			continue
+		}
+		if (!omitted) records.push(scan.record)
+		position = scan.next
 	}
-
-	return {
-		records: steps.flatMap((step) => step.records),
-		errors: steps.flatMap((step) => step.errors),
-	}
+	return { records, errors }
 }
 
 /**
@@ -825,6 +1077,8 @@ export function scanRecords(input: string, options?: ParseOptions): RecordsResul
  *
  * @example
  * ```ts
+ * import { deriveHeader, resolveParseOptions, scanRecords } from '@orkestrel/csv'
+ *
  * deriveHeader(scanRecords('a,a\n1,2').records, resolveParseOptions())
  * // { columns: ['a', 'a_2'], body: [...], errors: [...] }
  * ```
@@ -847,20 +1101,26 @@ export function deriveHeader(
 
 	const rawNames = first.fields.map((field) => field.value)
 	const columns = uniqueColumns(rawNames)
-	const errors: CSVError[] = []
-	const seen: string[] = []
-	rawNames.forEach((name, index) => {
+	const errors = rawNames.flatMap((name, index) => {
 		if (name.trim() === '') {
-			errors.push(new CSVError('EMPTY_HEADER', 'header name is empty', first.start, { index }))
-		} else if (seen.includes(name)) {
-			errors.push(
-				new CSVError('DUPLICATE_HEADER', 'header name repeats an earlier one', first.start, {
-					name,
-					index,
+			return [
+				new CSVError('header name is empty', {
+					code: 'EMPTY_HEADER',
+					location: first.start,
+					context: { index },
 				}),
-			)
+			]
 		}
-		seen.push(name)
+		if (rawNames.indexOf(name) < index) {
+			return [
+				new CSVError('header name repeats an earlier one', {
+					code: 'DUPLICATE_HEADER',
+					location: first.start,
+					context: { name, index },
+				}),
+			]
+		}
+		return []
 	})
 
 	return { columns, body: records.slice(1), errors }
@@ -883,6 +1143,8 @@ export function deriveHeader(
  *
  * @example
  * ```ts
+ * import { buildRow, resolveParseOptions, scanRecords } from '@orkestrel/csv'
+ *
  * buildRow(scanRecords('1,2').records[0], ['a', 'b', 'c'], resolveParseOptions())
  * // { row: { a: '1', b: '2', c: undefined }, error: CSVError('RAGGED_ROW', ...) }
  * ```
@@ -896,7 +1158,7 @@ export function buildRow(
 	const fields = record.fields
 	const actual = fields.length
 	const row: CSVRow = Object.create(null)
-	for (const position of Array.from({ length: width }).keys()) {
+	for (let position = 0; position < width; position += 1) {
 		const columnName = columns[position]
 		if (columnName === undefined) continue
 		const field = fields[position]
@@ -907,21 +1169,67 @@ export function buildRow(
 
 	if (actual < width) {
 		if (options.ragged === 'pad') return { row }
-		const error = new CSVError('RAGGED_ROW', 'record has fewer fields than columns', record.start, {
-			expected: width,
-			actual,
+		const error = new CSVError('record has fewer fields than columns', {
+			code: 'RAGGED_ROW',
+			location: record.start,
+			context: { expected: width, actual },
 		})
 		return options.ragged === 'error' ? { error } : { row, error }
 	}
 
 	if (options.ragged === 'pad') return { row }
 	const dropped = fields.slice(width).map((field) => field.value)
-	const error = new CSVError('RAGGED_ROW', 'record has more fields than columns', record.start, {
-		expected: width,
-		actual,
-		dropped,
+	const error = new CSVError('record has more fields than columns', {
+		code: 'RAGGED_ROW',
+		location: record.start,
+		context: { expected: width, actual, dropped },
 	})
 	return options.ragged === 'error' ? { error } : { row, error }
+}
+
+/**
+ * Checks whether every non-empty string cell holds canonical `'true'` or `'false'`.
+ *
+ * @param cells - Non-empty raw cell strings
+ * @returns True if `cells` is non-empty and all values equal `'true'` or `'false'`; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { matchesCSVBooleanColumn } from '@orkestrel/csv'
+ *
+ * matchesCSVBooleanColumn(['true', 'false']) // true
+ * matchesCSVBooleanColumn(['true', '1'])     // false
+ * ```
+ */
+export function matchesCSVBooleanColumn(cells: readonly string[]): boolean {
+	return (
+		cells.length > 0 && cells.every((value) => value === BOOLEAN_TRUE || value === BOOLEAN_FALSE)
+	)
+}
+
+/**
+ * Checks whether every non-empty string cell holds a canonical safe integer or real decimal.
+ *
+ * @param cells - Non-empty raw cell strings
+ * @returns True if `cells` is non-empty and all values match canonical integer or decimal rules; false otherwise
+ *
+ * @example
+ * ```ts
+ * import { matchesCSVNumericColumn } from '@orkestrel/csv'
+ *
+ * matchesCSVNumericColumn(['1', '2.5']) // true
+ * matchesCSVNumericColumn(['007', '1']) // false
+ * ```
+ */
+export function matchesCSVNumericColumn(cells: readonly string[]): boolean {
+	return (
+		cells.length > 0 &&
+		cells.every((value) =>
+			CANONICAL_INTEGER_PATTERN.test(value)
+				? Number.isSafeInteger(Number(value))
+				: REAL_PATTERN.test(value),
+		)
+	)
 }
 
 /**
@@ -935,6 +1243,8 @@ export function buildRow(
  *
  * @example
  * ```ts
+ * import { matchesCSV } from '@orkestrel/csv'
+ *
  * matchesCSV('id,name\n1,Ada\n2,Grace') // true
  * matchesCSV('Alice said, hello.\nBob replied, bye.') // false
  * ```
@@ -947,11 +1257,18 @@ export function matchesCSV(text: string): boolean {
 	const leadingNonCSV = new Set(['{', '[', '<', '#', '|'])
 	if (leadingNonCSV.has(trimmed.charAt(0))) return false
 
-	const parsed = parseCSV(text, { strict: false, header: true, ragged: 'error', infer: false })
-	if (parsed.errors.length > 0) return false
-
-	const { columns, rows } = parsed.table
-	if (columns.length < 2 || rows.length < 2) return false
+	const resolved = resolveParseOptions({
+		header: true,
+		ragged: 'error',
+		infer: false,
+		strict: false,
+	})
+	const scanned = scanRecords(text, resolved)
+	if (scanned.errors.length > 0) return false
+	const header = deriveHeader(scanned.records, resolved)
+	if (header.errors.length > 0) return false
+	const columns = header.columns
+	if (columns.length < 2 || header.body.length < 2) return false
 	if (new Set(columns).size !== columns.length) return false
 
 	const headerPattern = /^[\p{L}_][\p{L}\p{N} _/-]{0,63}$/u
@@ -963,20 +1280,18 @@ export function matchesCSV(text: string): boolean {
 		if (!headerPattern.test(column)) return false
 	}
 
-	for (const row of rows) {
-		for (const column of columns) {
-			if (row[column] === undefined) return false
-		}
-	}
+	const built = header.body.map((record) => buildRow(record, columns, resolved))
+	if (built.some((result) => result.error !== undefined || result.row === undefined)) return false
+	const rows = built.flatMap((result) => (result.row === undefined ? [] : [result.row]))
+	if (rows.length < 2) return false
+	if (rows.some((row) => columns.some((column) => row[column] === undefined))) return false
 
 	if (columns.length >= 3) return true
 
 	return columns.some((column) => {
-		const values: string[] = []
-		for (const row of rows) {
-			const value = row[column]
-			if (isString(value)) values.push(value)
-		}
-		return inferColumnType(values) !== 'text'
+		const cells = rows
+			.map((row) => row[column])
+			.filter((value): value is string => isString(value) && value !== '')
+		return matchesCSVBooleanColumn(cells) || matchesCSVNumericColumn(cells)
 	})
 }

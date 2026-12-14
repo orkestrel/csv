@@ -18,7 +18,7 @@ npm install @orkestrel/csv
 
 ## Requirements
 
-- Node.js >= 22.12.0
+- Node.js >= 22.18.0
 - Dual ESM and CommonJS builds from one entry point
 - Runtime dependencies: `@orkestrel/codec` and `@orkestrel/contract`
 
@@ -42,7 +42,7 @@ workspace — a `CSVInterface` exposing `rows`, `errors`, `find` / `filter` /
 `export()`. Given an already-parsed `CSVTable` instead of a string, the table
 is adopted as-is and `errors` is empty. Type inference (`options.infer`) is
 conservative and opt-in — left off, every cell is a `string`. Every row is
-built with a null prototype, so a hostile header name (`__proto__`,
+built with a null prototype, so an untrusted header name (`__proto__`,
 `constructor`) can never reach `Object.prototype`.
 
 ```ts
@@ -56,9 +56,22 @@ renderCSV(csv.table)
 back to CSV text; tab-separated output is the same call with
 `delimiter: '\t'`. Dialect is controlled through options on both sides —
 `delimiter` / `quote` / `escape` / `header` / `trim` / `ragged` / `infer` /
-`limit` / `strict` on parse, `quotes` / `blank` / `sanitize` / `bom` /
-`newline` / `columns` on render. Rendering sanitizes formula-injection
-prefixes (`=`, `+`, `-`, `@`) by default (`options.sanitize`).
+`limit` / `strict` on parse, `quotes` / `blank` / `sanitize` / `bom` / `newline` /
+`columns` on render. Rendering sanitizes formula-injection prefixes (`=`, `+`, `-`, `@`) by default (`options.sanitize`).
+
+For incremental chunked ingestion and serialized batch output without whole-document buffering, `createCSVParser` (`CSVParser`) and `createCSVWriter` (`CSVWriter`) stream records lazily across chunks:
+
+```ts
+import { createCSVParser, createCSVWriter } from '@orkestrel/csv'
+
+const parser = createCSVParser()
+parser.parse('id,name\n1,') // []
+parser.parse('Ada\n') // [{ id: '1', name: 'Ada' }]
+parser.flush() // []
+
+const writer = createCSVWriter()
+writer.write([{ id: 1, name: 'Ada' }]) // 'id,name\r\n1,Ada\r\n'
+```
 
 ## Collecting parse errors with positions
 

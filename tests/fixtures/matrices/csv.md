@@ -7,7 +7,7 @@ What RFC 4180 parsing, quoting, escaping, header resolution, ragged-row handling
 - A row is one rule. Its condition columns are checks on a subject, a blank cell is no check, and the row matches when every check is met.
 - A check is `x`, `not x`, `a | b`, `none a | b`, `> 5`, `< 5`, `>= 5`, `<= 5`, `5..10`, or `outside 5..10`. Inside a table, write the bar as `\|`.
 - Its outcome columns are what it concludes, one value a cell. Every row that matches speaks, and no two say different things of one subject.
-- A state of `holds` is true of the library today and is verified against real `parseCSV`, `renderCSV`, `scanRecords`, `deriveHeader`, `buildRow`, and `resolveParseOptions` calls.
+- A state of `holds` is true of the library today and is verified against real `parseCSV`, `renderCSV`, `scanRecords`, `deriveHeader`, `buildRow`, `scanQuoted`, and `resolveParseOptions` calls.
 
 ## Axes
 
@@ -86,7 +86,7 @@ How blank lines, whitespace lines, comments, BOMs, trailing breaks, record limit
 | csv-26 | dialect |        |        |        |        |        | commentLine     |       | skipped  | clear          | A line opening with the configured comment prefix is skipped entirely.        | holds |       |
 | csv-27 | dialect |        |        |        |        |        | leadingBom      |       | stripped | clear          | A single leading UTF-8 BOM is stripped before scanning positions.             | holds |       |
 | csv-28 | dialect |        |        |        |        |        | trailingNewline |       | ignored  | clear          | A trailing record break at end-of-input produces no trailing empty record.    | holds |       |
-| csv-29 | dialect |        |        |        |        |        | limitExceeded   |       | omitted  | LIMIT_EXCEEDED | Records past `limit` are omitted and emit LIMIT_EXCEEDED once.                | holds |       |
+| csv-29 | dialect |        |        |        |        |        | limitExceeded   |       | omitted  | LIMIT_EXCEEDED | Records past `limit` are omitted and emit LIMIT_EXCEEDED one time.            | holds |       |
 | csv-30 | dialect |        |        |        |        |        | invalidOption   |       | rejected | INVALID_OPTION | Invalid separator, empty comment, or negative limit throws INVALID_OPTION.    | holds |       |
 
 ## Rendering, quoting, and sanitization

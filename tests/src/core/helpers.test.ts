@@ -2,17 +2,24 @@ import {
 	MAX_ERRORS,
 	advancePosition,
 	assertValidSeparators,
+	buildHeaderCSVRow,
 	buildRow,
 	deriveColumns,
 	deriveHeader,
-	isBreakChar,
 	isCSVError,
-	isRowList,
+	matchesBlankCSVRecord,
+	matchesBreakChar,
 	matchesCSV,
+	matchesCSVBooleanColumn,
+	matchesCSVBreakCode,
+	matchesCSVFieldEndCode,
+	matchesCSVNumericColumn,
+	matchesCSVSpaces,
 	needsQuote,
 	quoteMinimal,
 	quoteNonnumeric,
 	quoteStyleToPolicy,
+	refuseCSVOption,
 	scanRecords,
 	renderCSV,
 	renderRecord,
@@ -26,6 +33,7 @@ import {
 	scanRecord,
 	scanUnquoted,
 	serializeCell,
+	trimCSVSpaces,
 	uniqueColumns,
 	uniqueName,
 	wrapQuoted,
@@ -134,6 +142,14 @@ describe('resolveParseOptions', () => {
 		const error = captureError(() => resolveParseOptions({ comment: '' }))
 		expect(isCSVError(error) && error.code === 'INVALID_OPTION').toBe(true)
 	})
+
+	it.each(['#\r', '#\n', '\r\n'])(
+		'throws INVALID_OPTION when comment contains CR or LF (%j)',
+		(comment) => {
+			const error = captureError(() => resolveParseOptions({ comment }))
+			expect(isCSVError(error) && error.code === 'INVALID_OPTION').toBe(true)
+		},
+	)
 
 	it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
 		'throws INVALID_OPTION when limit is %j',
@@ -267,9 +283,20 @@ describe('wrapQuoted', () => {
 		expect(wrapQuoted('a\\b', options)).toBe('"a\\\\b"')
 	})
 
-	it('uses a custom quote character', () => {
-		const options = resolveRenderOptions({ quote: "'", delimiter: ',' })
-		expect(wrapQuoted("a'b", options)).toBe("'a''b'")
+	it('uses a custom quote character including $ without replacement-pattern corruption', () => {
+		const single = resolveRenderOptions({ quote: "'", delimiter: ',' })
+		expect(wrapQuoted("a'b", single)).toBe("'a''b'")
+
+		const dollarDouble = resolveRenderOptions({ quote: '$', escape: 'double', delimiter: ',' })
+		expect(wrapQuoted('x$y', dollarDouble)).toBe('$x$$y$')
+		expect(renderCSV([{ a: 'x$y' }], { quote: '$', header: false })).toBe('$x$$y$')
+
+		const dollarBackslash = resolveRenderOptions({
+			quote: '$',
+			escape: 'backslash',
+			delimiter: ',',
+		})
+		expect(wrapQuoted('x$y\\z', dollarBackslash)).toBe('$x\\$y\\\\z$')
 	})
 
 	it('is the policy selected by quoteStyleToPolicy for "always"', () => {
@@ -334,7 +361,7 @@ describe('deriveColumns', () => {
 })
 
 describe('renderRecord', () => {
-	it('renders a row to a delimited line via the given quote policy', () => {
+	it('renders a row to a delimited line using the given quote policy', () => {
 		const options = resolveRenderOptions()
 		expect(renderRecord({ a: 1, b: 2 }, ['a', 'b'], options, quoteMinimal)).toBe('1,2')
 	})
@@ -373,24 +400,6 @@ describe('serializeCell', () => {
 	})
 })
 
-describe('isRowList', () => {
-	it('accepts a readonly CSVRow[] value', () => {
-		expect(isRowList([{ a: 1 }, { b: 2 }])).toBe(true)
-	})
-
-	it('accepts an empty array', () => {
-		expect(isRowList([])).toBe(true)
-	})
-
-	it('rejects a CSVTable value', () => {
-		expect(isRowList({ columns: ['a'], rows: [{ a: 1 }] })).toBe(false)
-	})
-
-	it('rejects a CSVTable with empty columns/rows', () => {
-		expect(isRowList({ columns: [], rows: [] })).toBe(false)
-	})
-})
-
 describe('renderCSV', () => {
 	it('renders a CSVTable input', () => {
 		const csv = renderCSV({ columns: ['a', 'b'], rows: [{ a: 1, b: 2 }] })
@@ -423,7 +432,7 @@ describe('renderCSV', () => {
 		expect(csv).toBe(',\r\n1,')
 	})
 
-	it('serializes nested objects/arrays via JSON.stringify', () => {
+	it('serializes nested objects/arrays using JSON.stringify', () => {
 		const csv = renderCSV([{ a: { x: 1 }, b: [1, 2] }], { header: false })
 		expect(csv).toBe('"{""x"":1}","[1,2]"')
 	})
@@ -488,16 +497,16 @@ describe('advancePosition', () => {
 	})
 })
 
-describe('isBreakChar', () => {
+describe('matchesBreakChar', () => {
 	it('reports true for CR and LF', () => {
-		expect(isBreakChar('\r')).toBe(true)
-		expect(isBreakChar('\n')).toBe(true)
+		expect(matchesBreakChar('\r')).toBe(true)
+		expect(matchesBreakChar('\n')).toBe(true)
 	})
 
 	it('reports false for a letter, an empty string, and a tab', () => {
-		expect(isBreakChar('a')).toBe(false)
-		expect(isBreakChar('')).toBe(false)
-		expect(isBreakChar('\t')).toBe(false)
+		expect(matchesBreakChar('a')).toBe(false)
+		expect(matchesBreakChar('')).toBe(false)
+		expect(matchesBreakChar('\t')).toBe(false)
 	})
 })
 
@@ -571,11 +580,14 @@ describe('scanUnquoted', () => {
 		expect(scan.next.offset).toBe(2)
 	})
 
-	it('collects BAD_QUOTE for an interior quote, keeping it literal', () => {
+	it('collects BAD_QUOTE for an interior quote with exact coordinates, keeping it literal', () => {
 		const scan = scanUnquoted('a"b', START, resolveParseOptions())
 		expect(scan.field).toEqual({ value: 'a"b', quoted: false })
 		expect(scan.errors).toHaveLength(1)
 		expect(scan.errors[0]?.code).toBe('BAD_QUOTE')
+		expect(scan.errors[0]?.offset).toBe(1)
+		expect(scan.errors[0]?.line).toBe(1)
+		expect(scan.errors[0]?.column).toBe(2)
 	})
 
 	it('trims only when options.trim is true', () => {
@@ -626,12 +638,30 @@ describe('scanQuoted', () => {
 		expect(scan.field.value).toBe('unterminated')
 	})
 
-	it('collects BAD_QUOTE for an illegal char after a closing quote, appending the remainder literally', () => {
+	it('collects BAD_QUOTE for an illegal char after a closing quote with exact post-break coordinates', () => {
 		const scan = scanQuoted('"ab"c,x', START, resolveParseOptions())
 		expect(scan.errors).toHaveLength(1)
 		expect(scan.errors[0]?.code).toBe('BAD_QUOTE')
 		expect(scan.errors[0]?.offset).toBe(4)
 		expect(scan.field).toEqual({ value: 'abc', quoted: true })
+
+		const lfScan = scanQuoted('"x\ny"c', START, resolveParseOptions())
+		expect(lfScan.errors[0]?.code).toBe('BAD_QUOTE')
+		expect(lfScan.errors[0]?.offset).toBe(5)
+		expect(lfScan.errors[0]?.line).toBe(2)
+		expect(lfScan.errors[0]?.column).toBe(3)
+
+		const crScan = scanQuoted('"x\ry"c', START, resolveParseOptions())
+		expect(crScan.errors[0]?.code).toBe('BAD_QUOTE')
+		expect(crScan.errors[0]?.offset).toBe(5)
+		expect(crScan.errors[0]?.line).toBe(2)
+		expect(crScan.errors[0]?.column).toBe(3)
+
+		const crlfScan = scanQuoted('"x\r\ny"c', START, resolveParseOptions())
+		expect(crlfScan.errors[0]?.code).toBe('BAD_QUOTE')
+		expect(crlfScan.errors[0]?.offset).toBe(6)
+		expect(crlfScan.errors[0]?.line).toBe(2)
+		expect(crlfScan.errors[0]?.column).toBe(3)
 	})
 })
 
@@ -658,10 +688,14 @@ describe('scanRecord', () => {
 		expect(scan.next).toEqual({ offset: 4, line: 2, column: 1 })
 	})
 
-	it('scans a full record ending at end-of-input', () => {
+	it('scans a full record ending at end-of-input and returns one empty field past end-of-input', () => {
 		const scan = scanRecord('a,b', START, resolveParseOptions())
 		expect(scan.record.fields).toHaveLength(2)
 		expect(scan.next.offset).toBe(3)
+
+		const pastEnd = scanRecord('a', { offset: 5, line: 1, column: 6 }, resolveParseOptions())
+		expect(pastEnd.record.fields).toEqual([{ value: '', quoted: false }])
+		expect(pastEnd.next).toEqual({ offset: 5, line: 1, column: 6 })
 	})
 })
 
@@ -829,7 +863,7 @@ describe('scanRecords', () => {
 		expect(doubledError.code).toBe('BAD_QUOTE')
 	})
 
-	it('parses tab-separated text via delimiter "\\t"', () => {
+	it('parses tab-separated text using delimiter "\\t"', () => {
 		const { records } = scanRecords('a\tb\n1\t2', { delimiter: '\t' })
 		expect(records.map((record) => record.fields)).toEqual([
 			[
@@ -995,5 +1029,100 @@ describe('matchesCSV', () => {
 		['object', { a: 1 }],
 	])('rejects non-string %s input', (_label, value) => {
 		expect(Reflect.apply(matchesCSV, undefined, [value])).toBe(false)
+	})
+})
+
+describe('refuseCSVOption', () => {
+	it('builds an INVALID_OPTION CSVError with filtered context and preserved cause', () => {
+		const cause = new TypeError('bad fault')
+		const error = refuseCSVOption(
+			{
+				key: 'quote',
+				reason: 'invalid',
+				path: ['quote'],
+				known: ['delimiter', 'quote'],
+				cause,
+			},
+			'CSVParser',
+		)
+		expect(isCSVError(error)).toBe(true)
+		expect(error.code).toBe('INVALID_OPTION')
+		expect(error.context).toEqual({
+			key: 'quote',
+			reason: 'invalid',
+			known: ['delimiter', 'quote'],
+		})
+		expect(error.cause).toBe(cause)
+	})
+})
+
+describe('buildHeaderCSVRow', () => {
+	it('builds a null-prototype header row mapping every column name to itself', () => {
+		const row = buildHeaderCSVRow(['a', '__proto__'])
+		expect(Object.getPrototypeOf(row)).toBeNull()
+		expect(row.a).toBe('a')
+		expect(Object.getOwnPropertyDescriptor(row, '__proto__')?.value).toBe('__proto__')
+	})
+})
+
+describe('matchesCSVBreakCode', () => {
+	it('accepts CR and LF code units and rejects other code units', () => {
+		expect(matchesCSVBreakCode(13)).toBe(true)
+		expect(matchesCSVBreakCode(10)).toBe(true)
+		expect(matchesCSVBreakCode(44)).toBe(false)
+	})
+})
+
+describe('matchesCSVFieldEndCode', () => {
+	it('accepts delimiter, CR, and LF code units only', () => {
+		expect(matchesCSVFieldEndCode(44, 44)).toBe(true)
+		expect(matchesCSVFieldEndCode(13, 44)).toBe(true)
+		expect(matchesCSVFieldEndCode(10, 44)).toBe(true)
+		expect(matchesCSVFieldEndCode(65, 44)).toBe(false)
+	})
+})
+
+describe('matchesCSVSpaces', () => {
+	it('checks whether a slice holds only ASCII spaces and horizontal tabs', () => {
+		expect(matchesCSVSpaces('a  \tb', 1, 4)).toBe(true)
+		expect(matchesCSVSpaces('a x b', 1, 4)).toBe(false)
+	})
+})
+
+describe('trimCSVSpaces', () => {
+	it('trims leading and trailing spaces and horizontal tabs only', () => {
+		expect(trimCSVSpaces(' \tAda\t ')).toBe('Ada')
+		expect(trimCSVSpaces('Ada')).toBe('Ada')
+		expect(trimCSVSpaces('\u00A0Ada')).toBe('\u00A0Ada')
+	})
+})
+
+describe('matchesBlankCSVRecord', () => {
+	it('recognizes a single unquoted empty field and rejects quoted or multi-field records', () => {
+		expect(matchesBlankCSVRecord([{ value: '', quoted: false }])).toBe(true)
+		expect(matchesBlankCSVRecord([{ value: '', quoted: true }])).toBe(false)
+		expect(
+			matchesBlankCSVRecord([
+				{ value: '', quoted: false },
+				{ value: '', quoted: false },
+			]),
+		).toBe(false)
+	})
+})
+
+describe('matchesCSVBooleanColumn', () => {
+	it('accepts canonical boolean cells and rejects empty or mixed values', () => {
+		expect(matchesCSVBooleanColumn(['true', 'false'])).toBe(true)
+		expect(matchesCSVBooleanColumn(['true', '1'])).toBe(false)
+		expect(matchesCSVBooleanColumn([])).toBe(false)
+	})
+})
+
+describe('matchesCSVNumericColumn', () => {
+	it('accepts canonical integers and decimals and rejects leading zeros or traps', () => {
+		expect(matchesCSVNumericColumn(['1', '-2', '3.5'])).toBe(true)
+		expect(matchesCSVNumericColumn(['007', '1'])).toBe(false)
+		expect(matchesCSVNumericColumn(['9999999999999999999'])).toBe(false)
+		expect(matchesCSVNumericColumn([])).toBe(false)
 	})
 })

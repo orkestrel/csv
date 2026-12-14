@@ -21,9 +21,10 @@ describe('CSV — construction', () => {
 		])
 	})
 
-	it('surfaces collected parse malformations via errors', () => {
+	it('surfaces collected parse malformations in errors', () => {
 		const csv = new CSV('a,b\n1,2,3')
-		expect(csv.errors.length).toBeGreaterThan(0)
+		expect(csv.errors).toHaveLength(1)
+		expect(csv.errors[0]?.code).toBe('RAGGED_ROW')
 	})
 
 	it('adopts a CSVTable as-is, with no errors', () => {
@@ -90,7 +91,8 @@ describe('CSV — map (copy-on-write)', () => {
 	it('carries the same columns (reference and content)', () => {
 		const csv = new CSV('a,b\n1,2')
 		const rewritten = csv.map((row) => row)
-		expect(rewritten.table.columns).toEqual(csv.table.columns)
+		expect(rewritten.table.columns).toBe(csv.table.columns)
+		expect(rewritten.table.columns).toEqual(['a', 'b'])
 	})
 
 	it('never mutates the original instance', () => {
@@ -115,7 +117,7 @@ describe('CSV — stream', () => {
 		expect(csv.stream()).toBeInstanceOf(ReadableStream)
 	})
 
-	it('yields exactly the rows, in order, via a reader loop', async () => {
+	it('yields exactly the rows, in order, using a reader loop', async () => {
 		const csv = new CSV('a,b\n1,2\n3,4')
 		const reader = csv.stream().getReader()
 		const first = await reader.read()
@@ -172,6 +174,12 @@ describe('CSV — export', () => {
 		const csv = new CSV(table)
 		const result = csv.export()
 		expect(Object.keys(result.columns)).toEqual(['name', 'age', 'active', 'meta'])
+		expect(result.columns.name && createContract(result.columns.name).schema.type).toBe('string')
+		expect(result.columns.age && createContract(result.columns.age).schema.type).toBe('integer')
+		expect(result.columns.active && createContract(result.columns.active).schema.type).toBe(
+			'boolean',
+		)
+		expect(result.columns.meta && createContract(result.columns.meta).schema.type).toBeUndefined()
 		const record = assertAndNarrow(isRecord, result.schema)
 		const properties = assertAndNarrow(isRecord, record.properties)
 		expect(Object.keys(properties)).toEqual(['name', 'age', 'active', 'meta'])
@@ -219,12 +227,12 @@ describe('CSV — export', () => {
 		expect(csvError.code).toBe('INVALID_OPTION')
 	})
 
-	it('returns a value structurally assignable to { key, columns, schema }', () => {
+	it('returns a value with key, columns, and JSON Schema properties', () => {
 		const csv = new CSV('a,b\n1,2')
 		const result = csv.export()
-		expect(typeof result.key).toBe('string')
-		expect(typeof result.columns).toBe('object')
-		expect(typeof result.schema).toBe('object')
+		expect(result.key).toBe('a')
+		expect(Object.keys(result.columns)).toEqual(['a', 'b'])
+		expect(result.schema.type).toBe('object')
 	})
 
 	it('derives the same columns as the standalone deriveShapes helper for a mixed table', () => {
@@ -237,5 +245,16 @@ describe('CSV — export', () => {
 		}
 		const csv = new CSV(table)
 		expect(csv.export().columns).toEqual(deriveShapes(table))
+	})
+
+	it('preserves a __proto__ column cleanly across export()', () => {
+		const csv = new CSV('__proto__,b\n1,2')
+		const exported = csv.export()
+		expect(exported.key).toBe('__proto__')
+		expect(Object.hasOwn(exported.columns, '__proto__')).toBe(true)
+		expect(Object.keys(exported.columns)).toEqual(['__proto__', 'b'])
+		const schemaRecord = assertAndNarrow(isRecord, exported.schema)
+		const properties = assertAndNarrow(isRecord, schemaRecord.properties)
+		expect(Object.hasOwn(properties, '__proto__')).toBe(true)
 	})
 })

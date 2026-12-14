@@ -1,14 +1,23 @@
-import { columnTypeShape, createCSV, createTableContract, isCSVError, parseCSV } from '@src/core'
+import {
+	columnTypeShape,
+	createCSV,
+	createCSVParser,
+	createCSVWriter,
+	createTableContract,
+	isCSVError,
+	parseCSV,
+} from '@src/core'
 import { captureError } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import { assertAndNarrow } from '../../setup.js'
 
-// This file covers the two @src/core factories — createCSV (returns a
-// working CSVInterface backed by a real CSV instance) and createTableContract
+// This file covers the four @src/core factories — createCSV (returns a
+// working CSVInterface backed by a real CSV instance), createTableContract
 // (compiles a Columns map into a ContractInterface<CSVRow>, the bridge for typed
-// export/import interop with @orkestrel/database). Full parse/render corpora
-// live in CSV.test.ts / parsers.test.ts — here we assert each factory hands
-// back a usable handle.
+// export/import interop with @orkestrel/database), createCSVParser, and
+// createCSVWriter. Full parse/render corpora live in CSV.test.ts,
+// parsers.test.ts, CSVParser.test.ts, and CSVWriter.test.ts — here we assert
+// each factory returns an isolated, validated handle.
 
 describe('createCSV', () => {
 	it('parses a CSV string into a working CSVInterface', () => {
@@ -69,6 +78,7 @@ describe('createTableContract', () => {
 		const contract = createTableContract(columns)
 
 		expect(contract.schema.type).toBe('object')
+		expect(Object.keys(contract.schema.properties ?? {})).toEqual(['name', 'age', 'active'])
 	})
 
 	it('accepts a conforming row', () => {
@@ -104,5 +114,32 @@ describe('createTableContract', () => {
 		const contract = createTableContract(columns)
 
 		for (const row of table.rows) expect(contract.is(row)).toBe(true)
+	})
+})
+
+describe('createCSVParser', () => {
+	it('returns isolated streaming handles and enforces options', () => {
+		const first = createCSVParser({ trim: true })
+		const second = createCSVParser()
+
+		expect(first.parse('a,b\n  1 ,2\n3,')).toEqual([{ a: '1', b: '2' }])
+		expect(second.columns).toEqual([])
+		expect(second.parse('x\n9\n')).toEqual([{ x: '9' }])
+		expect(first.flush()).toEqual([{ a: '3', b: '' }])
+		const bad = captureError(() => createCSVParser({ limit: -1 }))
+		expect(isCSVError(bad) && bad.code).toBe('INVALID_OPTION')
+	})
+})
+
+describe('createCSVWriter', () => {
+	it('returns isolated stateful writer handles and enforces options', () => {
+		const first = createCSVWriter()
+		const second = createCSVWriter({ newline: '\n' })
+
+		expect(first.write([{ a: 1 }])).toBe('a\r\n1\r\n')
+		expect(second.columns).toEqual([])
+		expect(second.write([{ b: 2 }])).toBe('b\n2\n')
+		const bad = captureError(() => createCSVWriter({ delimiter: '' }))
+		expect(isCSVError(bad) && bad.code).toBe('INVALID_OPTION')
 	})
 })

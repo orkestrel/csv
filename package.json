@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/csv",
-	"version": "0.0.22",
+	"version": "0.0.23",
 	"description": "A typed CSV toolkit — RFC 4180 parsing and rendering with typed rows, dialect control, and structural database interop. Part of the @orkestrel line.",
 	"keywords": [
 		"csv",
@@ -78,13 +78,13 @@
 		"@microsoft/api-extractor": "^7.61.0",
 		"@orkestrel/guide": "^0.0.40",
 		"@orkestrel/probe": "^0.0.38",
-		"@orkestrel/scaffold": "^0.0.165",
+		"@orkestrel/scaffold": "^0.0.166",
 		"@orkestrel/test": "^0.0.60",
 		"@types/node": "^26.6.12",
-		"oxfmt": "^0.82.0",
+		"oxfmt": "^0.83.0",
 		"oxlint": "1.96.0",
 		"typescript": "^7.0.2",
-		"vite": "^8.4.2",
+		"vite": "^8.4.3",
 		"vitest": "^5.1.2"
 	},
 	"engines": {

@@ -134,4 +134,13 @@ describe('deriveShapes', () => {
 		expect(contract.is(1)).toBe(true)
 		expect(contract.is('x')).toBe(true)
 	})
+
+	it('keeps __proto__ as an own column key rather than mutating Object.prototype', () => {
+		const columns = deriveShapes({
+			columns: ['__proto__', 'b'],
+			rows: [Object.assign(Object.create(null), { ['__proto__']: '1', b: 'x' })],
+		})
+		expect(Object.hasOwn(columns, '__proto__')).toBe(true)
+		expect(Object.keys(columns)).toEqual(['__proto__', 'b'])
+	})
 })

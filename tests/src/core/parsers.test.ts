@@ -33,9 +33,14 @@ describe('parseIntegerCell', () => {
 		expect(parseIntegerCell('abc')).toBeUndefined()
 	})
 
-	it('rejects an out-of-safe-range magnitude', () => {
+	it('rejects out-of-safe-range magnitude', () => {
 		expect(parseIntegerCell('9999999999999999999')).toBeUndefined()
 		expect(parseIntegerCell(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER)
+	})
+
+	it('rejects leading zeros where `@orkestrel/contract` `parseInteger` coerces them', () => {
+		expect(contractParseInteger('007')).toBe(7)
+		expect(parseIntegerCell('007')).toBeUndefined()
 	})
 })
 
@@ -54,6 +59,11 @@ describe('parseReal', () => {
 		expect(parseReal('abc')).toBeUndefined()
 		expect(parseReal('1e10')).toBeUndefined()
 	})
+
+	it('rejects leading zeros where `@orkestrel/contract` `parseNumber` coerces them', () => {
+		expect(contractParseNumber('007.5')).toBe(7.5)
+		expect(parseReal('007.5')).toBeUndefined()
+	})
 })
 
 describe('parseBooleanCell', () => {
@@ -66,20 +76,8 @@ describe('parseBooleanCell', () => {
 		expect(parseBooleanCell('True')).toBeUndefined()
 		expect(parseBooleanCell('1')).toBeUndefined()
 	})
-})
 
-describe("@orkestrel/contract parsers, compared against this package's own coercers", () => {
-	it('`parseInteger("007")` reads 7 from `@orkestrel/contract` while `parseIntegerCell` reads undefined', () => {
-		expect(contractParseInteger('007')).toBe(7)
-		expect(parseIntegerCell('007')).toBeUndefined()
-	})
-
-	it('`parseNumber("007.5")` reads 7.5 from `@orkestrel/contract` while `parseReal` refuses the leading zero', () => {
-		expect(contractParseNumber('007.5')).toBe(7.5)
-		expect(parseReal('007.5')).toBeUndefined()
-	})
-
-	it('`parseBoolean` reads true for "1" and false for "0" while `parseBooleanCell` reads undefined', () => {
+	it('rejects binary digits where `@orkestrel/contract` `parseBoolean` accepts them', () => {
 		expect(contractParseBoolean('1')).toBe(true)
 		expect(contractParseBoolean('0')).toBe(false)
 		expect(parseBooleanCell('1')).toBeUndefined()
@@ -152,9 +150,10 @@ describe('parseCSV', () => {
 		expect(empty.errors).toEqual([])
 	})
 
-	it('never lets a hostile header pollute Object.prototype', () => {
+	it('never lets an untrusted header pollute Object.prototype', () => {
 		const { table } = parseCSV('x,__proto__,constructor\n1,2,3')
 		const row = requireValue(table.rows[0], 'expected first parsed row')
+		expect(Object.getPrototypeOf(row)).toBeNull()
 		expect(Object.getOwnPropertyDescriptor(row, '__proto__')?.value).toBe('2')
 		expect(row.constructor).toBe('3')
 		const plain: Record<string, unknown> = {}
@@ -162,12 +161,15 @@ describe('parseCSV', () => {
 		expect(Object.getPrototypeOf({})).toBe(Object.prototype)
 	})
 
-	it('infers column types end-to-end; buildInferenceTraps stay text', () => {
+	it('infers column types end-to-end while keeping numeric lookalikes as text', () => {
 		const inferred = parseCSV('value\n1\n2\n3', { infer: true })
 		expect(inferred.table.rows).toEqual([{ value: 1 }, { value: 2 }, { value: 3 }])
 
 		const notInferred = parseCSV('value\n1\n2\n3', { infer: false })
 		expect(notInferred.table.rows).toEqual([{ value: '1' }, { value: '2' }, { value: '3' }])
+
+		const trapped = parseCSV('value\n007\n1e5\n3,14', { infer: true })
+		expect(trapped.table.rows).toEqual([{ value: '007' }, { value: '1e5' }, { value: '3' }])
 	})
 
 	it('throws the first collected error when strict is true; collects otherwise', () => {
@@ -191,7 +193,7 @@ describe('parseCSV', () => {
 		])
 	})
 
-	it('caps DATA records via limit while exempting the header', () => {
+	it('caps DATA records with limit while exempting the header', () => {
 		const { table, errors } = parseCSV('h1,h2\n1,2\n3,4', { limit: 2 })
 		expect(table.rows).toHaveLength(2)
 		expect(errors.filter((error) => error.code === 'LIMIT_EXCEEDED')).toHaveLength(0)
@@ -206,7 +208,7 @@ describe('parseCSV', () => {
 		expect(error.line).toBe(4)
 	})
 
-	it('caps records unchanged via limit when header is false', () => {
+	it('caps records unchanged with limit when header is false', () => {
 		const { table, errors } = parseCSV('a\nb\nc', { header: false, limit: 2 })
 		expect(table.rows).toHaveLength(2)
 		expect(errors.filter((error) => error.code === 'LIMIT_EXCEEDED')).toHaveLength(1)

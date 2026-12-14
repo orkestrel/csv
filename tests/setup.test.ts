@@ -1,6 +1,6 @@
 // The shared test infrastructure's own proof. `tests/setup.ts` is the fixture module every
-// Vitest project of this workspace loads first, so its narrowing helper and its adversarial
-// CSV builders are the ground the parser and renderer suites stand on. Each contract below is
+// Vitest project of this workspace loads first, so its narrowing helper and its boundary
+// CSV builders are the ground the parser and renderer suites stand on. Each following contract is
 // asserted against a hand-written expectation or a runtime predicate, never against the
 // builder that produced the value, so a fixture that drifts cannot agree with itself here.
 //
@@ -17,13 +17,21 @@ import { describe, expect, it } from 'vitest'
 import {
 	assertAndNarrow,
 	buildInferenceTraps,
+	buildLengthProxy,
 	buildMixedNewlineCSV,
 	buildQuotedField,
 	buildRaggedCSV,
+	buildThrowingCellRow,
+	buildThrowingKeysProxyRow,
+	buildThrowingLengthProxy,
+	buildThrowingRowArray,
 	isNamedRow,
+	shapeCSVError,
+	sliceSeededText,
 	survivesNumericRead,
 	TEST_SEED,
 } from './setup.js'
+import { captureError } from '@orkestrel/test'
 
 describe('TEST_SEED', () => {
 	it('is a non-negative safe integer, so every suite seeds a generator from the same value', () => {
@@ -155,5 +163,70 @@ describe('survivesNumericRead', () => {
 		expect(survivesNumericRead('007')).toBe(false)
 		expect(survivesNumericRead('NaN')).toBe(false)
 		expect(survivesNumericRead('1e5')).toBe(false)
+	})
+})
+
+describe('sliceSeededText', () => {
+	it('partitions input into deterministic non-empty chunks joining back verbatim', () => {
+		const input = buildMixedNewlineCSV().repeat(4)
+		const first = sliceSeededText(input, TEST_SEED)
+		const second = sliceSeededText(input, TEST_SEED)
+
+		expect(first.length).toBeGreaterThan(1)
+		expect(first.every((chunk) => chunk.length > 0)).toBe(true)
+		expect(first.join('')).toBe(input)
+		expect(second).toEqual(first)
+	})
+})
+
+describe('buildLengthProxy', () => {
+	it('builds an array proxy exposing a configured length value', () => {
+		expect(buildLengthProxy(2 ** 32).length).toBe(2 ** 32)
+		expect(buildLengthProxy(-1).length).toBe(-1)
+		expect(buildLengthProxy(1.5).length).toBe(1.5)
+	})
+})
+
+describe('buildThrowingLengthProxy', () => {
+	it('builds an array proxy whose length getter throws an Error', () => {
+		expect(captureError(() => buildThrowingLengthProxy().length)).toBeInstanceOf(Error)
+	})
+})
+
+describe('buildThrowingRowArray', () => {
+	it('builds an array whose indexed slot getter throws an Error', () => {
+		expect(captureError(() => buildThrowingRowArray()[0])).toBeInstanceOf(Error)
+	})
+})
+
+describe('buildThrowingCellRow', () => {
+	it('builds a row object whose id getter throws a RangeError', () => {
+		expect(captureError(() => buildThrowingCellRow().id)).toBeInstanceOf(RangeError)
+	})
+})
+
+describe('buildThrowingKeysProxyRow', () => {
+	it('builds a row Proxy whose ownKeys trap throws a RangeError', () => {
+		expect(captureError(() => Object.keys(buildThrowingKeysProxyRow()))).toBeInstanceOf(RangeError)
+	})
+})
+
+describe('shapeCSVError', () => {
+	it('projects code, coordinates, and context for equality checks', () => {
+		expect(
+			shapeCSVError({
+				code: 'BAD_QUOTE',
+				line: 2,
+				column: 4,
+				offset: 9,
+				context: { field: 1 },
+			}),
+		).toEqual({
+			code: 'BAD_QUOTE',
+			line: 2,
+			column: 4,
+			offset: 9,
+			context: { field: 1 },
+		})
 	})
 })
