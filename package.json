@@ -71,15 +71,15 @@
 		"test:setup": "vitest run --config vite.config.ts --no-cache --project setup"
 	},
 	"dependencies": {
-		"@orkestrel/codec": "^0.0.19",
+		"@orkestrel/codec": "^0.0.20",
 		"@orkestrel/contract": "^0.0.32"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.61.2",
-		"@orkestrel/guide": "^0.0.41",
-		"@orkestrel/probe": "^0.0.39",
+		"@orkestrel/guide": "^0.0.42",
+		"@orkestrel/probe": "^0.0.40",
 		"@orkestrel/scaffold": "^0.0.174",
-		"@orkestrel/test": "^0.0.65",
+		"@orkestrel/test": "^0.0.66",
 		"@types/node": "^26.6.12",
 		"oxfmt": "^0.84.0",
 		"oxlint": "1.96.0",
