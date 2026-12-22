@@ -611,11 +611,17 @@ export function matchesCSVSpaces(text: string, start: number, end: number): bool
  * ```
  */
 export function trimCSVSpaces(value: string): string {
-	if (value.length === 0) return value
-	const first = value.charCodeAt(0)
-	const last = value.charCodeAt(value.length - 1)
-	if (first !== 32 && first !== 9 && last !== 32 && last !== 9) return value
-	return value.replace(/^[ \t]+/, '').replace(/[ \t]+$/, '')
+	const length = value.length
+	for (let start = 0; start < length; start += 1) {
+		const startCode = value.charCodeAt(start)
+		if (startCode === 32 || startCode === 9) continue
+		for (let end = length; end > start; end -= 1) {
+			const endCode = value.charCodeAt(end - 1)
+			if (endCode === 32 || endCode === 9) continue
+			return start === 0 && end === length ? value : value.slice(start, end)
+		}
+	}
+	return ''
 }
 
 /**
@@ -672,12 +678,12 @@ export function matchesBreakChar(char: string): boolean {
  * ```
  */
 export function scanBreak(source: string, position: Position): Position | undefined {
-	const char = source.charAt(position.offset)
-	if (char === '\r') {
-		const width = source.charAt(position.offset + 1) === '\n' ? 2 : 1
+	const code = source.charCodeAt(position.offset)
+	if (code === 13) {
+		const width = source.charCodeAt(position.offset + 1) === 10 ? 2 : 1
 		return { offset: position.offset + width, line: position.line + 1, column: 1 }
 	}
-	if (char === '\n') return { offset: position.offset + 1, line: position.line + 1, column: 1 }
+	if (code === 10) return { offset: position.offset + 1, line: position.line + 1, column: 1 }
 	return undefined
 }
 

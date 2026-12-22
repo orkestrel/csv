@@ -538,6 +538,15 @@ describe('scanBreak', () => {
 	it('returns undefined when not at a break', () => {
 		expect(scanBreak('ab', START)).toBeUndefined()
 	})
+
+	it('consumes a bare CR at end-of-input and returns undefined past it', () => {
+		expect(scanBreak('a\r', { offset: 1, line: 1, column: 2 })).toEqual({
+			offset: 2,
+			line: 2,
+			column: 1,
+		})
+		expect(scanBreak('a', { offset: 1, line: 1, column: 2 })).toBeUndefined()
+	})
 })
 
 describe('scanCommentLine', () => {
@@ -1094,6 +1103,24 @@ describe('trimCSVSpaces', () => {
 		expect(trimCSVSpaces(' \tAda\t ')).toBe('Ada')
 		expect(trimCSVSpaces('Ada')).toBe('Ada')
 		expect(trimCSVSpaces('\u00A0Ada')).toBe('\u00A0Ada')
+	})
+
+	it('trims one padded side and keeps interior spaces and tabs', () => {
+		expect(trimCSVSpaces('\t Ada')).toBe('Ada')
+		expect(trimCSVSpaces('Ada \t')).toBe('Ada')
+		expect(trimCSVSpaces(' Ada \t Lovelace ')).toBe('Ada \t Lovelace')
+		expect(trimCSVSpaces(' x ')).toBe('x')
+	})
+
+	it('returns an empty string for empty or all-space input', () => {
+		expect(trimCSVSpaces('')).toBe('')
+		expect(trimCSVSpaces(' ')).toBe('')
+		expect(trimCSVSpaces(' \t \t')).toBe('')
+	})
+
+	it('stops at whitespace other than spaces and tabs', () => {
+		expect(trimCSVSpaces(' \n Ada \r ')).toBe('\n Ada \r')
+		expect(trimCSVSpaces(' \u3000Ada\uFEFF ')).toBe('\u3000Ada\uFEFF')
 	})
 })
 
